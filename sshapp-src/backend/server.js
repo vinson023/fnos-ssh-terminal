@@ -21,6 +21,7 @@ import { startTunnels, stopTunnels } from './lib/tunnels.js';
 import { collect as collectMonitor } from './lib/monitor.js';
 import { reapSessions } from './lib/reaper.js';
 import { describeSessions } from './lib/sessionview.js';
+import { SftpService } from './lib/sftp.js';
 
 const PROTO = 'sshapp.v1';
 const log = (...a) => console.log(new Date().toISOString(), ...a);
@@ -382,6 +383,122 @@ app.post(['/api/sessions/:id/detach', '/app/sshapp/api/sessions/:id/detach'], (r
   if (view) send(view, 'detached', { sessionId: s.id, reason: 'api-detach', persisted: !s.closed });
   res.json({ ok: true, persisted: !s.closed });
 });
+
+/* ───────────────────────── SFTP 文件面板 ─────────────────────────
+ *
+ * SFTP 依附于一个已打开的 SSH 会话（sessionId），复用它的连接：既不二次
+ * 认证，也不会因为翻目录把远端 sshd 的连接数耗尽。会话在 NAS 上存活时，
+ * 即使浏览器已经关掉，文件操作仍可用。
+ */
+
+const SFTP_HTTP = {
+  BAD_REQUEST: 400,
+  SFTP_PATH_INVALID: 400,
+  SFTP_BAD_CURSOR: 400,
+  SFTP_NOT_FOUND: 404,
+  SESSION_NOT_FOUND: 404,
+  SFTP_PERMISSION_DENIED: 403,
+  SFTP_EXISTS: 409,
+  SFTP_NOT_EMPTY: 409,
+  SFTP_TOO_MANY: 413,
+  SFTP_TOO_LARGE: 413,
+  SFTP_UNSUPPORTED: 501,
+  SFTP_UNAVAILABLE: 502,
+  SFTP_CHANNEL_CLOSED: 502,
+  SFTP_TIMEOUT: 504,
+  SFTP_NO_SPACE: 507,
+  SFTP_FAILED: 500,
+};
+
+function sendSftpError(res, e) {
+  if (res.headersSent) return;
+  const code = e?.code || 'SFTP_FAILED';
+  const status = SFTP_HTTP[code] || 500;
+  if (status >= 500) log(`sftp error ${code}:`, e?.message);
+  res.status(status).json({ code, message: e?.message || 'SFTP 操作失败', ...(e?.extra || {}) });
+}
+
+// Express 4 不捕获 async handler 的拒绝；不包一层，一次远端报错就是
+// unhandledRejection（Node 默认直接退出进程）。
+const ah = (fn) => (req, res) => Promise.resolve(fn(req, res)).catch((e) => sendSftpError(res, e));
+
+// 打开 SFTP 通道是异步的，单独包一层；失败时不要把半成品留在会话上
+async function sftpOf(ctx, sessionId) {
+  if (!sessionId || typeof sessionId !== 'string') {
+    throw new SshError('BAD_REQUEST', '缺少 sessionId：SFTP 依附于一个已打开的 SSH 会话');
+  }
+  const s = ctx.sessions.get(sessionId);
+  if (!s) throw new SshError('SESSION_NOT_FOUND', '会话不存在或已结束，请重新连接主机');
+  if (s.closed) throw new SshError('SESSION_NOT_FOUND', '会话已结束，请重新连接主机');
+  if (s.sftp && !s.sftp.closed) return { session: s, svc: s.sftp };
+  try {
+    const svc = await SftpService.open(s.client);
+    s.sftp = svc;
+    return { session: s, svc };
+  } catch (e) {
+    s.sftp = null;
+    throw e;
+  }
+}
+
+// 主目录：前端拿到绝对路径后再开始翻目录，避免各服务器对 `.` / `~` 解释不一
+app.get(['/api/sftp/home', '/app/sshapp/api/sftp/home'], ah(async (req, res) => {
+  const { svc } = await sftpOf(ctxFor(req.uid), req.query.sessionId);
+  const home = await svc.realpath('.');
+  res.json({ home });
+}));
+
+app.get(['/api/sftp/list', '/app/sshapp/api/sftp/list'], ah(async (req, res) => {
+  const { svc } = await sftpOf(ctxFor(req.uid), req.query.sessionId);
+  const r = await svc.list(req.query.path, {
+    cursor: req.query.cursor,
+    limit: req.query.limit,
+    resolveLinks: req.query.links !== '0',
+  });
+  res.json(r);
+}));
+
+app.get(['/api/sftp/stat', '/app/sshapp/api/sftp/stat'], ah(async (req, res) => {
+  const { svc } = await sftpOf(ctxFor(req.uid), req.query.sessionId);
+  res.json({ entry: await svc.stat(req.query.path) });
+}));
+
+app.post(['/api/sftp/mkdir', '/app/sshapp/api/sftp/mkdir'], ah(async (req, res) => {
+  const ctx = ctxFor(req.uid);
+  const b = req.body || {};
+  const { svc } = await sftpOf(ctx, b.sessionId);
+  const r = await svc.mkdir(b.path, { parents: b.parents === true, mode: b.mode ?? 0o755 });
+  await audit(ctx, { event: 'sftp_mkdir', sessionId: b.sessionId, path: r.path, created: r.created });
+  res.json(r);
+}));
+
+app.post(['/api/sftp/rename', '/app/sshapp/api/sftp/rename'], ah(async (req, res) => {
+  const ctx = ctxFor(req.uid);
+  const b = req.body || {};
+  const { svc } = await sftpOf(ctx, b.sessionId);
+  const r = await svc.rename(b.from, b.to, { overwrite: b.overwrite === true });
+  await audit(ctx, { event: 'sftp_rename', sessionId: b.sessionId, from: r.from, to: r.to, overwrite: b.overwrite === true });
+  res.json(r);
+}));
+
+app.post(['/api/sftp/remove', '/app/sshapp/api/sftp/remove'], ah(async (req, res) => {
+  const ctx = ctxFor(req.uid);
+  const b = req.body || {};
+  const { svc } = await sftpOf(ctx, b.sessionId);
+  const r = await svc.remove(b.path, { recursive: b.recursive === true });
+  await audit(ctx, { event: 'sftp_remove', sessionId: b.sessionId, path: r.path, recursive: b.recursive === true, removed: r.removed });
+  res.json(r);
+}));
+
+app.post(['/api/sftp/chmod', '/app/sshapp/api/sftp/chmod'], ah(async (req, res) => {
+  const ctx = ctxFor(req.uid);
+  const b = req.body || {};
+  const { svc } = await sftpOf(ctx, b.sessionId);
+  const r = await svc.chmod(b.path, b.mode);
+  await audit(ctx, { event: 'sftp_chmod', sessionId: b.sessionId, path: r.path, mode: r.mode });
+  res.json(r);
+}));
+
 
 // 静态资源：同时支持根路径与网关前缀
 for (const prefix of ['/', '/app/sshapp/']) {
