@@ -1,0 +1,22 @@
+appname=sshapp
+version=0.1.10
+display_name=SSH 终端
+desc=飞牛 fnOS 上的 SSH 原生应用。所有 SSH 连接由 NAS 发起，浏览器只作操作界面。
+source=thirdparty
+platform=all
+
+maintainer=SSH App Project
+maintainer_url=https://example.invalid
+distributor=SSH App Project
+
+os_min_version=1.2.0401
+
+ctl_stop=true
+checkport=false
+
+install_dep_apps=nodejs_v22
+
+desktop_uidir=ui
+desktop_applaunchname=sshapp.main
+
+changelog=首个版本：主机管理、终端会话、统一网关接入、HTTP/HTTPS 双协议。

@@ -1,0 +1,120 @@
+#!/bin/bash
+# SSH 终端 · 生命周期入口
+# 契约：start / stop / status（status 退出码 0=运行中，3=未运行）
+# 服务监听 ${TRIM_APPDEST}/app.sock，由统一网关转发 /app/sshapp 的请求。
+
+export PATH=/var/apps/nodejs_v22/target/bin:$PATH
+
+LOG_FILE="${TRIM_PKGVAR}/app.log"
+PID_FILE="${TRIM_PKGVAR}/app.pid"
+SOCKET_PATH="${TRIM_APPDEST}/app.sock"
+APP_DIR="${TRIM_APPDEST}/server"
+DATA_DIR="${TRIM_PKGVAR}/data"
+
+log_msg() {
+    echo "$(date '+%Y-%m-%d %H:%M:%S') - $1" >> "$LOG_FILE"
+}
+
+check_process() {
+    local pid="$1"
+    kill -0 "$pid" 2>/dev/null
+}
+
+status_app() {
+    if [ -f "$PID_FILE" ]; then
+        local pid
+        pid="$(head -n 1 "$PID_FILE" | tr -d '[:space:]')"
+        if [ -n "$pid" ] && check_process "$pid"; then
+            return 0
+        fi
+        rm -f "$PID_FILE"
+    fi
+    return 1
+}
+
+start_app() {
+    if status_app; then
+        return 0
+    fi
+
+    log_msg "Starting sshapp..."
+    mkdir -p "$DATA_DIR"
+
+    # 残留 socket 会让监听失败，先清掉
+    rm -f "$SOCKET_PATH"
+
+    cd "$APP_DIR" || {
+        log_msg "APP_DIR not found: $APP_DIR"
+        echo "应用文件缺失：$APP_DIR" > "$TRIM_TEMP_LOGFILE"
+        return 1
+    }
+
+    SOCKET_PATH="$SOCKET_PATH" DATA_DIR="$DATA_DIR" \
+        node backend/server.js >> "$LOG_FILE" 2>&1 &
+
+    echo "$!" > "$PID_FILE"
+
+    # 等 socket 就绪，最多 10s
+    local i=0
+    while [ ! -S "$SOCKET_PATH" ] && [ "$i" -lt 20 ]; do
+        sleep 0.5
+        i=$((i + 1))
+    done
+
+    if [ ! -S "$SOCKET_PATH" ]; then
+        log_msg "socket not created after 10s"
+        echo "服务启动失败，请查看 ${LOG_FILE}" > "$TRIM_TEMP_LOGFILE"
+        return 1
+    fi
+
+    log_msg "Started, pid=$(cat "$PID_FILE")"
+    return 0
+}
+
+stop_app() {
+    log_msg "Stopping sshapp..."
+
+    if [ -f "$PID_FILE" ]; then
+        local pid
+        pid="$(head -n 1 "$PID_FILE" | tr -d '[:space:]')"
+
+        if [ -n "$pid" ] && check_process "$pid"; then
+            kill -TERM "$pid" 2>> "$LOG_FILE" || true
+
+            local count=0
+            while check_process "$pid" && [ "$count" -lt 10 ]; do
+                sleep 1
+                count=$((count + 1))
+            done
+
+            if check_process "$pid"; then
+                kill -KILL "$pid" 2>> "$LOG_FILE" || true
+            fi
+        fi
+
+        rm -f "$PID_FILE"
+    fi
+
+    rm -f "$SOCKET_PATH"
+    log_msg "Stopped"
+    return 0
+}
+
+case "$1" in
+    start)
+        start_app
+        ;;
+    stop)
+        stop_app
+        ;;
+    status)
+        if status_app; then
+            exit 0
+        fi
+        exit 3
+        ;;
+    *)
+        echo "Unknown command: $1" > "$TRIM_TEMP_LOGFILE"
+        exit 1
+        ;;
+esac

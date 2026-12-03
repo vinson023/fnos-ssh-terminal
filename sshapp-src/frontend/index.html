@@ -1,0 +1,387 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+<title>SSH 终端</title>
+<link rel="stylesheet" href="./vendor/xterm.css" />
+<link rel="stylesheet" href="./app.css?v=0.1.1f" />
+</head>
+<body>
+<div class="app" id="app">
+
+  <!-- 顶部：服务器状态（连接信息 + 实时监控，对应 Finallyshell 的监控条） -->
+  <aside class="monitor" id="monitor">
+    <div class="monitor-head">
+      <span class="ip" id="m-ip">—</span>
+      <span class="tag" id="m-arch">—</span>
+    </div>
+    <dl class="kv">
+      <div><dt>主机</dt><dd id="m-host">—</dd></div>
+      <div><dt>端口</dt><dd id="m-port">—</dd></div>
+      <div><dt>用户</dt><dd id="m-user">—</dd></div>
+      <div><dt>系统</dt><dd id="m-os">—</dd></div>
+      <div><dt>运行</dt><dd id="m-uptime">—</dd></div>
+      <div><dt>指纹</dt><dd id="m-fp" class="mono small">—</dd></div>
+    </dl>
+    <div class="m-metrics" id="m-metrics" hidden>
+      <div class="metric" title="CPU 使用率">
+        <span class="metric-label">CPU</span>
+        <span class="bar"><i id="bar-cpu"></i></span>
+        <span class="metric-val" id="val-cpu">—</span>
+      </div>
+      <div class="metric" title="内存占用 / 总量">
+        <span class="metric-label">内存</span>
+        <span class="bar"><i id="bar-mem"></i></span>
+        <span class="metric-val" id="val-mem">—</span>
+      </div>
+      <div class="metric" title="根分区占用 / 总量">
+        <span class="metric-label">磁盘</span>
+        <span class="bar"><i id="bar-disk"></i></span>
+        <span class="metric-val" id="val-disk">—</span>
+      </div>
+      <div class="metric" title="1 / 5 / 15 分钟平均负载">
+        <span class="metric-label">负载</span>
+        <span class="metric-val mono" id="val-load">—</span>
+      </div>
+    </div>
+  </aside>
+
+  <!-- 左下：会话 / 主机列表 -->
+  <aside class="sessions" id="sessions">
+    <div class="sessions-head">
+      <div class="seg">
+        <button class="seg-btn is-active" data-tab="hosts">主机</button>
+        <button class="seg-btn" data-tab="sessions">会话</button>
+      </div>
+      <button class="icon-btn" id="btn-refresh" title="刷新">⟳</button>
+    </div>
+
+    <div class="list" id="host-list"></div>
+    <div class="list hidden" id="session-list"></div>
+
+    <div class="sessions-foot">
+      <button class="primary block" id="btn-add-host">＋ 添加主机</button>
+    </div>
+  </aside>
+
+  <!-- 右上：终端 -->
+  <main class="terminal-wrap">
+    <div class="term-bar">
+      <span class="dot" id="conn-dot"></span>
+      <span class="conn-text" id="conn-text">未连接</span>
+      <span class="spacer"></span>
+      <button class="ghost" id="btn-reconnect" hidden>重新连接</button>
+      <button class="ghost" id="btn-close" hidden>关闭会话</button>
+    </div>
+    <div class="term-host" id="term"></div>
+  </main>
+
+  <!-- 右下：面板（M1 仅占位） -->
+  <section class="panel">
+    <div class="panel-tabs">
+      <button class="tab is-active">文件</button>
+      <button class="tab" disabled>传输</button>
+      <button class="tab" disabled>隧道</button>
+      <button class="tab" disabled>命令</button>
+    </div>
+    <div class="panel-body">
+      <p class="placeholder">文件面板待 M2-03 实现。</p>
+    </div>
+  </section>
+</div>
+
+<!-- 主机密钥确认 -->
+<div class="modal" id="hostkey-modal" hidden>
+  <div class="modal-card">
+    <h2 id="hk-title">确认主机密钥</h2>
+    <p class="modal-sub" id="hk-sub"></p>
+    <div class="fp-block">
+      <div class="fp-label">服务器指纹</div>
+      <div class="fp-value mono" id="hk-fp">—</div>
+    </div>
+    <div class="fp-block" id="hk-prev-wrap" hidden>
+      <div class="fp-label">此前记录的指纹</div>
+      <div class="fp-value mono danger" id="hk-prev">—</div>
+    </div>
+    <p class="warn" id="hk-warn" hidden>指纹与上次不同。这可能是服务器重装，也可能是中间人攻击。请与管理员核对后再继续。</p>
+    <div class="modal-actions">
+      <button class="ghost" id="hk-cancel">取消</button>
+      <button class="primary" id="hk-trust">我确认，继续连接</button>
+    </div>
+  </div>
+</div>
+
+<!-- 新建 / 编辑连接 -->
+<div class="modal" id="host-modal" hidden>
+  <div class="modal-card editor">
+    <div class="editor-head">
+      <h2 id="host-modal-title">新建连接</h2>
+      <button type="button" class="icon-btn" id="host-close" title="关闭">✕</button>
+    </div>
+
+    <div class="editor-body">
+      <nav class="editor-nav">
+        <button type="button" class="nav-item is-active" data-page="ssh">SSH 连接</button>
+        <button type="button" class="nav-item" data-page="terminal">终端</button>
+        <button type="button" class="nav-item" data-page="proxy">代理</button>
+        <button type="button" class="nav-item" data-page="tunnels">隧道</button>
+      </nav>
+
+      <div class="editor-pages">
+        <!-- ── SSH 连接 ── -->
+        <section class="page is-active" data-page="ssh">
+          <h3>SSH 连接</h3>
+
+          <div class="group-title">常规</div>
+          <div class="form-row">
+            <span class="row-label">名称</span>
+            <input name="name" placeholder="可选，例如 生产服务器" autocomplete="off" />
+          </div>
+          <div class="form-row">
+            <span class="row-label">主机</span>
+            <input name="host" placeholder="IP 或域名" autocomplete="off" />
+          </div>
+          <div class="form-row">
+            <span class="row-label">端口</span>
+            <input name="port" value="22" inputmode="numeric" class="w-port" />
+          </div>
+          <div class="form-row">
+            <span class="row-label">备注</span>
+            <textarea name="notes" rows="2"></textarea>
+          </div>
+
+          <div class="group-title">认证</div>
+          <div class="form-row">
+            <span class="row-label">认证方法</span>
+            <select name="auth" class="w-mid">
+              <option value="password">密码</option>
+              <option value="key">私钥</option>
+            </select>
+          </div>
+          <div class="form-row">
+            <span class="row-label">用户名</span>
+            <input name="username" placeholder="root" autocomplete="off" />
+          </div>
+
+          <div class="form-row" data-auth="password">
+            <span class="row-label">密码</span>
+            <input name="password" type="password" autocomplete="new-password" />
+          </div>
+
+          <div data-auth="key" hidden>
+            <div class="form-row">
+              <span class="row-label">私钥</span>
+              <textarea name="privateKey" rows="3" placeholder="粘贴 -----BEGIN OPENSSH PRIVATE KEY----- 全文"></textarea>
+            </div>
+            <div class="form-row">
+              <span class="row-label">私钥密码</span>
+              <input name="passphrase" type="password" autocomplete="new-password" />
+            </div>
+          </div>
+
+          <label class="check-row">
+            <input type="checkbox" name="rememberPassword" checked />
+            <span>记住密码</span>
+          </label>
+          <p class="hint">保存在 NAS 的凭据存储（加密文件）中，不写入 hosts.json。</p>
+
+          <div class="group-title">高级</div>
+          <label class="check-row">
+            <input type="checkbox" name="monitor" checked />
+            <span>启用 exec 通道（服务器监控）</span>
+          </label>
+          <p class="hint">有些跳板机在打开额外通道时会断开连接，这时请关闭此项。</p>
+        </section>
+
+        <!-- ── 终端 ── -->
+        <section class="page" data-page="terminal">
+          <h3>终端</h3>
+          <div class="form-row">
+            <span class="row-label">终端类型</span>
+            <input name="termType" list="term-types" placeholder="xterm-256color" autocomplete="off" />
+            <datalist id="term-types">
+              <option value="xterm-256color"></option>
+              <option value="xterm"></option>
+              <option value="xterm-color"></option>
+              <option value="vt100"></option>
+              <option value="vt220"></option>
+              <option value="linux"></option>
+              <option value="screen-256color"></option>
+              <option value="tmux-256color"></option>
+              <option value="ansi"></option>
+            </datalist>
+          </div>
+          <div class="form-row">
+            <span class="row-label">字符编码</span>
+            <select name="encoding" class="w-mid">
+              <option value="">默认：UTF-8</option>
+              <option value="gbk">GBK</option>
+              <option value="gb18030">GB18030</option>
+              <option value="big5">Big5</option>
+              <option value="shift_jis">Shift_JIS</option>
+              <option value="euc-kr">EUC-KR</option>
+            </select>
+          </div>
+          <p class="hint indented">服务器上的程序读写文字用的编码，也就是它的 locale。文字显示乱码时，试试 GBK、GB18030 或 Big5。</p>
+
+          <div class="form-row">
+            <span class="row-label">退格键发送</span>
+            <select name="backspace" class="w-mid">
+              <option value="">默认：ASCII 删除（^?）</option>
+              <option value="del">ASCII 删除（^?）</option>
+              <option value="ctrl-h">控制字符 H（^H）</option>
+            </select>
+          </div>
+          <div class="form-row">
+            <span class="row-label">删除键发送</span>
+            <select name="delete" class="w-mid">
+              <option value="">默认：VT220（ESC [3~）</option>
+              <option value="vt220">VT220（ESC [3~）</option>
+              <option value="del">ASCII 删除（^?）</option>
+              <option value="ctrl-h">控制字符 H（^H）</option>
+            </select>
+          </div>
+          <p class="hint indented">修改在下次连接时生效。</p>
+        </section>
+
+        <!-- ── 代理 ── -->
+        <section class="page" data-page="proxy">
+          <h3>代理</h3>
+          <div class="form-row">
+            <span class="row-label">类型</span>
+            <select name="proxyKind" class="w-mid">
+              <option value="">不使用</option>
+              <option value="socks5">SOCKS5</option>
+              <option value="http">HTTP</option>
+              <option value="jump">跳板机</option>
+            </select>
+          </div>
+          <p class="hint indented" id="proxy-hint">直接连接主机。</p>
+
+          <div data-proxy="socks5 http" hidden>
+            <div class="form-row">
+              <span class="row-label">地址</span>
+              <input name="proxyAddr" placeholder="代理地址" autocomplete="off" />
+            </div>
+            <div class="form-row">
+              <span class="row-label">端口</span>
+              <input name="proxyPort" inputmode="numeric" class="w-port" />
+            </div>
+            <div class="form-row">
+              <span class="row-label">用户名</span>
+              <input name="proxyUser" placeholder="代理不需要认证时留空" autocomplete="off" />
+            </div>
+            <div class="form-row">
+              <span class="row-label">密码</span>
+              <input name="proxyPassword" type="password" autocomplete="new-password" />
+            </div>
+          </div>
+
+          <div data-proxy="jump" hidden>
+            <div class="form-row">
+              <span class="row-label">跳板机</span>
+              <select name="jumpHostId" class="w-mid"></select>
+            </div>
+            <p class="hint indented">先登录另一个已保存的连接，再从那里连接这台主机，相当于 ssh -J。跳板机的主机指纹、登录方式和密码都用它自己的。</p>
+          </div>
+        </section>
+
+        <!-- ── 隧道 ── -->
+        <section class="page" data-page="tunnels">
+          <h3>隧道</h3>
+          <p class="hint flat">经过这个主机的连接转发的端口。已启用的隧道会在会话连接时启动，断开时停止。</p>
+
+          <div class="tunnel-table">
+            <div class="tunnel-head">
+              <span>类型</span><span>监听</span><span>转发到</span><span class="t-on">启用</span>
+            </div>
+            <div class="tunnel-rows" id="tunnel-rows"></div>
+            <div class="tunnel-empty" id="tunnel-empty">还没有隧道。添加一个来转发端口。</div>
+          </div>
+
+          <div class="tunnel-actions">
+            <button type="button" class="ghost" id="tunnel-add">添加…</button>
+            <button type="button" class="ghost" id="tunnel-edit" disabled>编辑…</button>
+            <button type="button" class="ghost" id="tunnel-remove" disabled>移除</button>
+          </div>
+          <p class="hint flat">修改在下次连接时生效。</p>
+        </section>
+      </div>
+    </div>
+
+    <div class="editor-foot">
+      <button type="button" class="ghost danger-btn" id="host-delete" hidden>删除连接</button>
+      <p class="editor-error" id="host-err" hidden></p>
+      <div class="editor-buttons">
+        <button type="button" class="ghost" id="host-cancel">取消</button>
+        <button type="button" class="primary" id="host-save">确定</button>
+      </div>
+    </div>
+  </div>
+</div>
+
+<!-- 通用确认框 -->
+<div class="modal modal-top" id="confirm-modal" hidden>
+  <div class="modal-card small">
+    <h2 id="confirm-title">确认</h2>
+    <p class="hint flat" id="confirm-body"></p>
+    <div class="editor-buttons">
+      <button type="button" class="ghost" id="confirm-cancel">取消</button>
+      <button type="button" class="primary danger-fill" id="confirm-ok">确定</button>
+    </div>
+  </div>
+</div>
+
+<!-- 隧道编辑 -->
+<div class="modal modal-top" id="tunnel-modal" hidden>
+  <div class="modal-card small">
+    <h2 id="tunnel-title">新建隧道</h2>
+    <div class="form-row">
+      <span class="row-label">类型</span>
+      <select name="tunnelKind" class="w-mid">
+        <option value="local">本地 (-L)</option>
+        <option value="remote">远程 (-R)</option>
+        <option value="dynamic">动态 (-D)</option>
+      </select>
+    </div>
+    <p class="hint indented" id="tunnel-hint">本机的程序连接监听端口，由服务器连接目标。</p>
+
+    <div class="form-row">
+      <span class="row-label">监听地址</span>
+      <input name="listenHost" placeholder="127.0.0.1" autocomplete="off" />
+    </div>
+    <div class="form-row">
+      <span class="row-label">监听端口</span>
+      <input name="listenPort" inputmode="numeric" class="w-port" />
+    </div>
+
+    <div data-tunnel-target>
+      <div class="form-row">
+        <span class="row-label">目标主机</span>
+        <input name="targetHost" placeholder="127.0.0.1" autocomplete="off" />
+      </div>
+      <div class="form-row">
+        <span class="row-label">目标端口</span>
+        <input name="targetPort" inputmode="numeric" class="w-port" />
+      </div>
+    </div>
+
+    <label class="check-row">
+      <input type="checkbox" name="tunnelEnabled" checked />
+      <span>启用</span>
+    </label>
+
+    <p class="editor-error" id="tunnel-err" hidden></p>
+    <div class="editor-buttons">
+      <button type="button" class="ghost" id="tunnel-cancel">取消</button>
+      <button type="button" class="primary" id="tunnel-save">确定</button>
+    </div>
+  </div>
+</div>
+
+<script src="./vendor/xterm.js"></script>
+<script src="./vendor/addon-fit.js"></script>
+<script src="./app.js?v=0.1.1f"></script>
+</body>
+</html>

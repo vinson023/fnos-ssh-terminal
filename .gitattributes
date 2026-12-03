@@ -1,0 +1,17 @@
+# 源码在 Windows 上开发、在 Linux(fnOS) 上运行，必须统一 LF，
+# 否则 shell 脚本带到 NAS 上会出现 "bad interpreter: /bin/bash^M"。
+* text=auto eol=lf
+
+*.sh   text eol=lf
+*.js   text eol=lf
+*.mjs  text eol=lf
+*.json text eol=lf
+*.md   text eol=lf
+
+# fnOS 生命周期脚本没有扩展名，单独声明
+sshapp/cmd/* text eol=lf
+
+*.png binary
+*.jpg binary
+*.gz  binary
+*.fpk binary

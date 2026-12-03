@@ -1,0 +1,25 @@
+# ── 依赖与构建产物 ─────────────────────────────
+node_modules/
+dist/
+
+# 由 scripts/build-fpk.sh 生成，禁止手改、不入库
+sshapp/app/server/
+
+# ── 凭据 / 会话状态（含 fnOS 登录 token，严禁入库）──
+/fnos
+/fnos-admin
+*.storage.json
+.env
+.env.*
+
+# ── 助手与工具缓存 ─────────────────────────────
+.workbuddy/
+.workbuddy-ai/
+
+# ── 第三方参考源码（独立仓库，单独管理）──────────
+reference/
+
+# ── 本地临时 ───────────────────────────────────
+*.log
+*.tmp
+.tmp/
