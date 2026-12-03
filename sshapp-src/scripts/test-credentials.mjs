@@ -50,7 +50,11 @@ async function waitHealthy() {
 async function api(method, url, body) {
   const r = await fetch(`${BASE}${url}`, {
     method,
-    headers: body ? { 'Content-Type': 'application/json' } : undefined,
+    // 身份改为 fail-closed 后，直连调试也必须带用户标识
+    headers: {
+      'X-Trim-Userid': 'poc',
+      ...(body ? { 'Content-Type': 'application/json' } : {}),
+    },
     body: body ? JSON.stringify(body) : undefined,
   });
   const text = await r.text();

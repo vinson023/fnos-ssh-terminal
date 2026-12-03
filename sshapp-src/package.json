@@ -8,9 +8,13 @@
   "scripts": {
     "start": "node backend/server.js",
     "smoke": "node scripts/smoke.mjs",
-    "test": "node scripts/test-proxy.mjs && node scripts/test-credentials.mjs",
+    "test": "npm run test:unit && npm run test:ws && npm run test:cred && npm run test:id",
+    "test:unit": "node scripts/test-proxy.mjs && node scripts/test-session-reclaim.mjs",
+    "test:ws": "node scripts/test-ws-liveness.mjs",
     "test:proxy": "node scripts/test-proxy.mjs",
-    "test:cred": "node scripts/test-credentials.mjs"
+    "test:reclaim": "node scripts/test-session-reclaim.mjs",
+    "test:cred": "node scripts/test-credentials.mjs",
+    "test:id": "node scripts/test-identity.mjs"
   },
   "dependencies": {
     "@xterm/addon-fit": "^0.10.0",

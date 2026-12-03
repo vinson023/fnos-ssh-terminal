@@ -100,6 +100,7 @@ export async function openShell(opts) {
     termType = 'xterm-256color',
     encoding = '',
     sock = null,
+    replayCap,
   } = opts;
 
   const client = new Client();
@@ -167,6 +168,7 @@ export async function openShell(opts) {
     stream,
     hostKey: captured?.fp || null,
     encoding,
+    replayCap: replayCap ?? undefined,
   });
 }
 
@@ -185,7 +187,7 @@ export function translateAuthError(e) {  const msg = String(e?.message || e);
 }
 
 export class Session {
-  constructor({ id, client, stream, hostKey, encoding = '' }) {
+  constructor({ id, client, stream, hostKey, encoding = '', replayCap = 64 * 1024 }) {
     this.id = id;
     this.client = client;
     this.stream = stream;
@@ -194,10 +196,19 @@ export class Session {
     this.createdAt = Date.now();
     this.lastActive = Date.now();
     this.closed = false;
-    this.replay = Buffer.alloc(0);
     this.view = null;
+    this.detachedAt = null;
+    this.paused = false;
     this._onData = null;
     this._onExit = null;
+
+    // 回放缓冲：按分片保存而不是每次 concat。`cat` 一个大文件会产生上万次
+    // 追加，旧实现每次全量复制，CPU 与内存都会随输出量平方增长。
+    this.replayCap = Math.max(0, Number(replayCap) || 0);
+    this._chunks = [];
+    this._head = 0;
+    this._replaySize = 0;
+    this._replayDirty = false;
 
     // 服务器编码 → UTF-8（xterm 只认 UTF-8）。有状态解码器，避免多字节字符被 chunk 边界切断。
     this._decoder = this.encoding && this.encoding !== 'utf-8' ? iconv.getDecoder(this.encoding) : null;
@@ -216,9 +227,49 @@ export class Session {
   }
 
   _pushReplay(chunk) {
-    this.replay = Buffer.concat([this.replay, chunk]);
-    const cap = 64 * 1024;
-    if (this.replay.length > cap) this.replay = this.replay.subarray(this.replay.length - cap);
+    if (!this.replayCap) return;
+    this._chunks.push(chunk);
+    this._replaySize += chunk.length;
+    this._replayDirty = true;
+
+    // 超出容量就从最旧的整片开始丢
+    while (this._replaySize > this.replayCap && this._head < this._chunks.length - 1) {
+      this._replaySize -= this._chunks[this._head].length;
+      this._head += 1;
+    }
+    // 单帧就超过容量的极端情况：只留这一帧的尾部
+    if (this._replaySize > this.replayCap) {
+      const last = this._chunks[this._chunks.length - 1];
+      this._chunks = [last.subarray(last.length - this.replayCap)];
+      this._head = 0;
+      this._replaySize = this._chunks[0].length;
+    }
+    // 回收已丢弃的前缀，避免数组无限增长
+    if (this._head > 32 && this._head * 2 >= this._chunks.length) {
+      this._chunks = this._chunks.slice(this._head);
+      this._head = 0;
+    }
+  }
+
+  /** 暂停/恢复从 SSH 通道读数——WS 发送缓冲拥堵时由上层调用。 */
+  pause() {
+    if (this.closed || this.paused) return;
+    this.paused = true;
+    try {
+      this.stream.pause();
+    } catch {
+      /* 通道已断 */
+    }
+  }
+
+  resume() {
+    if (!this.paused) return;
+    this.paused = false;
+    try {
+      this.stream.resume();
+    } catch {
+      /* 通道已断 */
+    }
   }
 
   _finish(code, signal) {
@@ -271,6 +322,21 @@ export class Session {
   }
 
   get replayText() {
-    return this.replay.toString('utf8');
+    if (this._replayDirty) {
+      let buf = this._head ? Buffer.concat(this._chunks.slice(this._head)) : Buffer.concat(this._chunks);
+      // 裁剪点常常落在多字节字符中间，直接解码会在终端开头留下一个 �。
+      // 丢掉前导的 UTF-8 续字节（10xxxxxx），保证从字符边界开始。
+      let i = 0;
+      while (i < buf.length && (buf[i] & 0xc0) === 0x80) i += 1;
+      if (i) buf = buf.subarray(i);
+      this._replayBuf = buf;
+      this._replayDirty = false;
+    }
+    return (this._replayBuf || Buffer.alloc(0)).toString('utf8');
+  }
+
+  /** 回放缓冲的字节数（调试/测试用） */
+  get replayBytes() {
+    return this._replaySize;
   }
 }

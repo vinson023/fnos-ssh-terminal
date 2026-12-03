@@ -8,7 +8,9 @@ import dns from 'node:dns/promises';
 import express from 'express';
 import { WebSocketServer } from 'ws';
 
-import { PORT, HOST, SOCKET_PATH, WEB_ROOT, DATA_ROOT, RUNTIME, PLATFORM, userFiles } from './lib/paths.js';
+import {
+  PORT, HOST, SOCKET_PATH, WEB_ROOT, DATA_ROOT, RUNTIME, PLATFORM, userFiles, isValidUid,
+} from './lib/paths.js';
 import { readJson, writeJson, withLock } from './lib/store.js';
 import { SecretStore } from './lib/secrets.js';
 import { KnownHosts } from './lib/hostkey.js';
@@ -17,6 +19,7 @@ import { normalizeHostInput, publicHost, effectiveTerminal } from './lib/hostmod
 import { openTransport } from './lib/netproxy.js';
 import { startTunnels, stopTunnels } from './lib/tunnels.js';
 import { collect as collectMonitor } from './lib/monitor.js';
+import { reapSessions } from './lib/reaper.js';
 
 const PROTO = 'sshapp.v1';
 const log = (...a) => console.log(new Date().toISOString(), ...a);
@@ -25,7 +28,8 @@ const log = (...a) => console.log(new Date().toISOString(), ...a);
 
 const ctxCache = new Map();
 function ctxFor(uid) {
-  const key = String(uid || 'poc');
+  const key = String(uid || '');
+  if (!isValidUid(key)) throw new SshError('BAD_UID', '用户标识不合法');
   if (ctxCache.has(key)) return ctxCache.get(key);
   const files = userFiles(key);
   const ctx = {
@@ -193,10 +197,53 @@ async function assertEgressAllowed(target) {
 const app = express();
 app.use(express.json({ limit: '256kb' }));
 
-function uidOf(req) {
-  return req.get('X-Trim-Userid') || req.get('x-trim-userid') || 'poc';
+/**
+ * 身份解析：只信网关注入的 X-Trim-Userid。
+ *
+ * 旧实现缺失时回落到 'poc'（fail-open）——任何能直连 18080 的人都能拿到
+ * poc 账号的全部主机与凭据，属越权。现在分两种监听方式：
+ *
+ *   unix socket（生产）：对端只能是本机进程，网关万一漏传头也不至于整站不可用，
+ *                        退回匿名用户并打一次告警；
+ *   TCP（本机调试）    ：默认一律 401，必须显式 ALLOW_ANON=1 才放开，
+ *                        因为此时任何 LAN 内的人都能直连。
+ *
+ * 返回 { uid } 或 { error }；同时做白名单校验，避免 uid 参与路径拼接时穿越。
+ */
+let warnedMissingUid = false;
+function resolveIdentity(headers) {
+  const raw = headers['x-trim-userid'];
+  if (raw !== undefined && raw !== null && String(raw).trim() !== '') {
+    const uid = String(raw).trim();
+    return isValidUid(uid) ? { uid } : { error: 'BAD_UID' };
+  }
+  if (RUNTIME.auth.allowAnon) return { uid: RUNTIME.auth.anonUid, anon: true };
+  if (SOCKET_PATH) {
+    if (!warnedMissingUid) {
+      warnedMissingUid = true;
+      log(`⚠️  未收到 X-Trim-Userid，按「${RUNTIME.auth.anonUid}」处理（unix socket 模式）；若为多用户环境请检查网关是否转发该头`);
+    }
+    return { uid: RUNTIME.auth.anonUid, anon: true, degraded: true };
+  }
+  return { error: 'NO_IDENTITY' };
 }
 
+function requireIdentity(req, res, next) {
+  const r = resolveIdentity(req.headers);
+  if (r.error === 'BAD_UID') {
+    return res.status(400).json({ code: 'BAD_UID', message: '用户标识不合法（仅允许字母、数字、下划线与短横线）' });
+  }
+  if (r.error) {
+    return res.status(401).json({
+      code: 'NO_IDENTITY',
+      message: '缺少身份信息：请通过飞牛网关访问；本地调试需设置 ALLOW_ANON=1',
+    });
+  }
+  req.uid = r.uid;
+  next();
+}
+
+// 健康检查不需要身份（也不返回任何用户数据），便于探活与排障
 app.get(['/api/health', '/app/sshapp/api/health'], (req, res) => {
   res.json({
     ok: true,
@@ -206,15 +253,21 @@ app.get(['/api/health', '/app/sshapp/api/health'], (req, res) => {
     platform: PLATFORM,
     proto: PROTO,
     dataRoot: DATA_ROOT,
+    auth: RUNTIME.auth.allowAnon ? 'anon-allowed' : 'gateway-only',
   });
 });
 
+// 其余全部 API 一律先过身份闸门
+for (const prefix of ['/api', '/app/sshapp/api']) {
+  app.use(prefix, requireIdentity);
+}
+
 app.get(['/api/hosts', '/app/sshapp/api/hosts'], async (req, res) => {
-  res.json({ hosts: await listHosts(ctxFor(uidOf(req))) });
+  res.json({ hosts: await listHosts(ctxFor(req.uid)) });
 });
 
 app.post(['/api/hosts', '/app/sshapp/api/hosts'], async (req, res) => {
-  const ctx = ctxFor(uidOf(req));
+  const ctx = ctxFor(req.uid);
   const body = req.body || {};
   const parsed = normalizeHostInput(body);
   if (!parsed.ok) {
@@ -242,7 +295,7 @@ app.post(['/api/hosts', '/app/sshapp/api/hosts'], async (req, res) => {
 });
 
 app.put(['/api/hosts/:id', '/app/sshapp/api/hosts/:id'], async (req, res) => {
-  const ctx = ctxFor(uidOf(req));
+  const ctx = ctxFor(req.uid);
   const id = req.params.id;
   const body = req.body || {};
 
@@ -282,7 +335,7 @@ app.put(['/api/hosts/:id', '/app/sshapp/api/hosts/:id'], async (req, res) => {
 });
 
 app.delete(['/api/hosts/:id', '/app/sshapp/api/hosts/:id'], async (req, res) => {
-  const ctx = ctxFor(uidOf(req));
+  const ctx = ctxFor(req.uid);
   const id = req.params.id;
   await withLock(ctx.files.hosts, async () => {
     const db = await readJson(ctx.files.hosts, { version: 1, hosts: [] });
@@ -296,7 +349,7 @@ app.delete(['/api/hosts/:id', '/app/sshapp/api/hosts/:id'], async (req, res) => 
 });
 
 app.get(['/api/sessions', '/app/sshapp/api/sessions'], (req, res) => {
-  const ctx = ctxFor(uidOf(req));
+  const ctx = ctxFor(req.uid);
   res.json({
     sessions: [...ctx.sessions.values()].map((s) => ({
       id: s.id, hostId: s.hostId, createdAt: s.createdAt, attached: !!s.view,
@@ -324,16 +377,87 @@ server.on('upgrade', (req, socket, head) => {
     socket.destroy();
     return;
   }
+  // WS 与 HTTP 走同一套身份规则：没有身份就在握手阶段拒绝，不留「先连上再说」的口子
+  const ident = resolveIdentity(req.headers);
+  if (ident.error) {
+    const status = ident.error === 'BAD_UID' ? '400 Bad Request' : '401 Unauthorized';
+    socket.end(`HTTP/1.1 ${status}\r\nConnection: close\r\nContent-Length: 0\r\n\r\n`);
+    return;
+  }
   wss.handleUpgrade(req, socket, head, (ws) => {
-    ws.uid = req.headers['x-trim-userid'] || 'poc';
+    ws.uid = ident.uid;
+    ws.anon = !!ident.anon;
     ws.username = req.headers['x-trim-username'] || '';
     wss.emit('connection', ws, req);
   });
 });
 
 function send(ws, t, d = {}, id) {
-  if (ws.readyState !== ws.OPEN) return;
+  if (ws.readyState !== ws.OPEN) return false;
   ws.send(JSON.stringify(id ? { t, id, d } : { t, d }));
+  return true;
+}
+
+/**
+ * WS 级流控：发送缓冲堆积说明浏览器读不动了（比如 `cat` 一个大文件），
+ * 此时必须把压力传回 SSH 通道，而不是继续往内存里塞。
+ * 恢复后调用 session.resume()。
+ */
+function watchDrain(ws, session) {
+  if (session._drainTimer || session.closed) return;
+  session._drainTimer = setInterval(() => {
+    const done = () => {
+      clearInterval(session._drainTimer);
+      session._drainTimer = null;
+    };
+    if (session.closed || session.view !== ws || ws.readyState !== ws.OPEN) {
+      done();
+      session.resume();
+      return;
+    }
+    if (ws.bufferedAmount <= RUNTIME.session.outputLowWater) {
+      done();
+      session.resume();
+    }
+  }, 50);
+  session._drainTimer.unref?.();
+}
+
+/**
+ * 解除视图绑定。三件事缺一不可：
+ *   1. 记 detachedAt —— 回收器据此判断闲置时长；
+ *   2. resume() —— 被 WS 流控暂停的通道要恢复，否则回放缓冲从此不再增长，
+ *      用户重新 attach 后看到的是「时间静止」的终端；
+ *   3. persistOnDetach 关闭时直接销毁会话。
+ */
+function releaseView(s) {
+  if (!s) return;
+  s.view = null;
+  s.detachedAt = Date.now();
+  s.resume();
+  if (!RUNTIME.session.persistOnDetach) s.close();
+}
+
+/** detach 保留时长；SESSION_TTL_MS 供测试覆盖（分钟粒度不够用） */
+function detachedTtlMs() {
+  const ms = Number(process.env.SESSION_TTL_MS);
+  if (Number.isFinite(ms) && ms > 0) return ms;
+  return RUNTIME.session.detachedTtlMin * 60000;
+}
+
+/**
+ * 周期回收：进程级唯一。放 start() 里启动而不是模块顶层，
+ * 避免被测试 import 时留下一个永不停歇的定时器。
+ */
+function startReaper() {
+  const timer = setInterval(() => {
+    for (const ctx of ctxCache.values()) {
+      const reaped = reapSessions(ctx, { ttlMs: detachedTtlMs() });
+      if (reaped.length) log('reaped idle sessions', ctx.uid, reaped.join(','));
+    }
+  }, RUNTIME.session.reapIntervalMs);
+  timer.unref?.();
+  return timer;
 }
 
 wss.on('connection', (ws) => {
@@ -341,9 +465,25 @@ wss.on('connection', (ws) => {
   let authed = false;
   const authTimer = setTimeout(() => {
     if (!authed) ws.close(4401, 'auth timeout');
-  }, 5000);
+  }, RUNTIME.session.authTimeoutMs);
 
-  const heartbeat = setInterval(() => send(ws, 'ping', { ts: Date.now() }), 30000);
+  // 心跳：只在发 ping 是不够的——浏览器/网络半开时 TCP 不会立刻断，
+  // 于是会话一直挂着并计入配额。这里检查客户端是否真的回了 pong。
+  ws.lastPong = Date.now();
+  const heartbeat = setInterval(() => {
+    const now = Date.now();
+    if (now - ws.lastPong > RUNTIME.session.pongTimeoutMs) {
+      log('ws heartbeat timeout', ws.uid, ws._socket?.remoteAddress || '');
+      try {
+        ws.terminate();
+      } catch {
+        /* ignore */
+      }
+      return;
+    }
+    send(ws, 'ping', { ts: now });
+  }, RUNTIME.session.heartbeatMs);
+  heartbeat.unref?.();
 
   ws.on('message', async (raw) => {
     let frame;
@@ -377,8 +517,8 @@ wss.on('connection', (ws) => {
         case 'detach': {
           const s = ctx.sessions.get(d.sessionId);
           if (s && s.view === ws) {
-            s.view = null;
-            send(ws, 'detached', { sessionId: s.id, reason: 'client-detach' });
+            releaseView(s);
+            send(ws, 'detached', { sessionId: s.id, reason: 'client-detach', persisted: !s.closed });
           }
           break;
         }
@@ -432,9 +572,10 @@ wss.on('connection', (ws) => {
   ws.on('close', () => {
     clearInterval(heartbeat);
     clearTimeout(authTimer);
-    // 视图断开不销毁会话：persistOnDetach 决定是否回收
+    // 视图断开不等于会话结束：仍可由另一窗口 attach 续接（persistOnDetach 控制）。
+    // 但必须记下 detachedAt，否则回收器无法判断它已经闲置多久。
     for (const s of ctx.sessions.values()) {
-      if (s.view === ws) s.view = null;
+      if (s.view === ws) releaseView(s);
     }
   });
 });
@@ -529,7 +670,7 @@ async function resolveTransport(ctx, rec, { trust = false } = {}) {
 
 /* ─────────────────── 监控轮询 ─────────────────── */
 
-function startMonitor(ws, session, rec) {
+function startMonitor(session) {
   const stop = () => {
     if (session.monitorTimer) {
       clearInterval(session.monitorTimer);
@@ -539,10 +680,13 @@ function startMonitor(ws, session, rec) {
   session.stopMonitor = stop;
 
   const tick = async () => {
-    if (session.closed || ws.readyState !== ws.OPEN) return stop();
+    if (session.closed) return stop();
+    // 跟随当前视图：用户 detach 期间不必采集，attach 回来后自动恢复
+    const view = session.view;
+    if (!view || view.readyState !== view.OPEN) return;
     try {
       const data = await collectMonitor(session.client);
-      send(ws, 'monitor', { sessionId: session.id, ...data });
+      send(view, 'monitor', { sessionId: session.id, ...data });
     } catch {
       // 采集失败不打断终端；跳板机常禁用额外通道，此时静默
     }
@@ -556,9 +700,19 @@ function startMonitor(ws, session, rec) {
 async function doOpen(ws, ctx, d) {
   const host = await getHost(ctx, d.hostId);
   if (!host) throw new SshError('HOST_NOT_FOUND', `主机 ${d.hostId} 不存在`);
+
+  // 先回收再判配额：否则「关掉页面」留下的僵尸会话会把额度占死，
+  // 用户表现就是连了几次之后再也开不了新终端（只能重启应用）。
+  const reaped = reapSessions(ctx, { ttlMs: detachedTtlMs() });
+  if (reaped.length) log('reaped idle sessions before open', ctx.uid, reaped.length);
+
   if (ctx.sessions.size >= RUNTIME.maxSessionsPerUser) {
-    ws.close(4429, 'too many sessions');
-    return;
+    // 不再 ws.close(4429)：断掉整条 WS 会连正在看的终端一起弄丢，
+    // 用错误帧让前端原地提示即可
+    throw new SshError(
+      'TOO_MANY_SESSIONS',
+      `会话数已达上限（${RUNTIME.maxSessionsPerUser}），请先关闭不用的终端`
+    );
   }
 
   await assertEgressAllowed(host.host);
@@ -592,6 +746,7 @@ async function doOpen(ws, ctx, d) {
       termType: term.termType,
       encoding: term.encoding,
       sock: tr.sock,
+      replayCap: RUNTIME.session.replayBufferKB * 1024,
     });
   } catch (e) {
     tr.cleanup();
@@ -604,13 +759,26 @@ async function doOpen(ws, ctx, d) {
   session.tunnels = [];
   ctx.sessions.set(session.id, session);
   session.view = ws;
+  session.detachedAt = null;
 
-  session.onData((chunk) => send(ws, 'output', { sessionId: session.id, data: chunk.toString('utf8') }));
+  session.onData((chunk) => {
+    // 输出必须跟着「当前视图」走，而不是开会话时那个 ws：
+    // 否则用户关掉页面再从会话列表 attach 回来时，只能看到回放，实时输出永远收不到。
+    const view = session.view;
+    if (!view || view.readyState !== view.OPEN) return; // 已 detach：只进回放缓冲
+    send(view, 'output', { sessionId: session.id, data: chunk.toString('utf8') });
+    if (view.bufferedAmount > RUNTIME.session.outputHighWater) {
+      // 浏览器读不动了：暂停 SSH 通道，让 TCP 窗口把压力顶回远端
+      session.pause();
+      watchDrain(view, session);
+    }
+  });
   session.onExit((code, signal) => {
     stopTunnels(session.tunnels);
     session.stopMonitor?.();
     tr.cleanup();
-    send(ws, 'exit', { sessionId: session.id, code, signal });
+    // 会话可能已经换了视图，退给最后一个还活着的视图
+    send(session.view || ws, 'exit', { sessionId: session.id, code, signal });
     ctx.sessions.delete(session.id);
   });
 
@@ -618,13 +786,13 @@ async function doOpen(ws, ctx, d) {
   let startedTunnels = [];
   if (Array.isArray(host.tunnels) && host.tunnels.length) {
     session.tunnels = startTunnels(session.client, host.tunnels, (e) => {
-      send(ws, 'tunnelError', { sessionId: session.id, message: e.message || String(e) });
+      send(session.view || ws, 'tunnelError', { sessionId: session.id, message: e.message || String(e) });
     });
     startedTunnels = session.tunnels.map((t) => ({ kind: t.kind, describe: t.describe }));
   }
 
   // 服务器监控：noMonitor 为 true 时跳过（部分跳板机不允许额外通道）
-  if (!host.noMonitor) startMonitor(ws, session, host);
+  if (!host.noMonitor) startMonitor(session);
 
   // 记录最近连接时间
   await withLock(ctx.files.hosts, async () => {
@@ -670,29 +838,44 @@ async function doAttach(ws, ctx, sessionId, d) {
     }
   }
   s.view = ws;
+  s.detachedAt = null;
+  // 重新接管的窗口可能更窄/更宽，按新视图的尺寸立即对齐一次
+  const cols = Number(d.cols) || 120;
+  const rows = Number(d.rows) || 32;
+  s.resize(cols, rows);
   send(ws, 'attached', {
     sessionId,
     replay: RUNTIME.session.replayBufferKB ? s.replayText : '',
-    cols: d.cols || 120,
-    rows: d.rows || 32,
+    truncated: s.replayBytes >= RUNTIME.session.replayBufferKB * 1024,
+    cols,
+    rows,
   });
 }
 
 /* ───────────────────────── 启动 ───────────────────────── */
 
 function start() {
+  startReaper();
+
   if (SOCKET_PATH) {
     server.listen(SOCKET_PATH, () => {
       log(`listening on unix socket ${SOCKET_PATH}`);
       log(`data root: ${DATA_ROOT}`);
+      log('identity: 由飞牛网关注入 X-Trim-Userid（fail-closed）');
     });
-  } else {
-    server.listen(PORT, HOST, () => {
-      log(`listening on http://${HOST}:${PORT}`);
-      log(`data root: ${DATA_ROOT}`);
-      log(`platform: ${PLATFORM} node ${process.version}`);
-    });
+    return;
   }
+
+  server.listen(PORT, HOST, () => {
+    log(`listening on http://${HOST}:${PORT}`);
+    log(`data root: ${DATA_ROOT}`);
+    log(`platform: ${PLATFORM} node ${process.version}`);
+    if (RUNTIME.auth.allowAnon) {
+      log(`⚠️  ALLOW_ANON=1：所有请求按用户「${RUNTIME.auth.anonUid}」处理，仅限本机调试，切勿在网关暴露的端口上开启`);
+    } else {
+      log('identity: 仅接受 X-Trim-Userid（缺失即 401）。本机调试请设 ALLOW_ANON=1');
+    }
+  });
 }
 
 const shutdown = (sig) => {

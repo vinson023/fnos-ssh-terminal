@@ -134,6 +134,8 @@ function handle(t, d) {
       break;
     case 'detached':
       if (d.reason === 'superseded') setStatus('fail', '已被另一处接管');
+      else if (d.persisted) setStatus('pending', '已断开（会话保留，可续接）');
+      else setStatus('fail', '会话已关闭');
       break;
     case 'hostKeyVerify':
       showHostKey(d);
@@ -243,7 +245,11 @@ function onTunnelsStarted(list) {
 
 function onSessionReady(d, replay) {
   state.sessionId = d.sessionId;
-  if (replay) term.write(replay);
+  if (replay) {
+    // 回放缓冲有上限，超了就只留最近一段；不提示的话用户会以为中间输出丢了
+    if (d.truncated) term.writeln('\x1b[33m[续接] 历史输出超过缓冲上限，仅显示最近一段\x1b[0m');
+    term.write(replay);
+  }
   setStatus('ok', '已连接');
   $('btn-reconnect').hidden = true;
   $('btn-close').hidden = false;
