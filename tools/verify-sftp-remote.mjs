@@ -408,6 +408,60 @@ async function main() {
     check('重启后恢复', restart.status === 200 && ['running', 'starting'].includes(restart.json?.tunnel?.status), restart.json?.tunnel?.status);
     busySrv.close();
 
+    /* ── 审计（M3-05）：真 sshd 跑出来的记录长什么样 ── */
+    console.log('\n审计');
+    const au = await req('GET', '/api/audit?limit=200');
+    const entries = au.json?.entries || [];
+    check('审计接口 200 且有记录', au.status === 200 && entries.length > 10, `${entries.length} 条`);
+    const openRec = entries.find((e) => e.event === 'session_open');
+    check('记下了 session_open（带主机/端口/IP）',
+      !!openRec && openRec.host === TARGET && String(openRec.port) === String(SSH_PORT) && !!openRec.ip,
+      `${openRec?.host}:${openRec?.port} ${openRec?.ip}`);
+    const closeRec = entries.find((e) => e.event === 'session_close');
+    check('记下了 session_close（带时长与退出码）',
+      !!closeRec && typeof closeRec.durationMs === 'number' && closeRec.exitCode === 0,
+      `${closeRec?.durationMs}ms exit=${closeRec?.exitCode}`);
+    check('记下了 tunnel_stop / tunnel_restart',
+      entries.some((e) => e.event === 'tunnel_stop') && entries.some((e) => e.event === 'tunnel_restart'));
+    check('审计里不含明文口令', !JSON.stringify(entries).includes(PW || '\u0000'));
+
+    const onlySftp = await req('GET', '/api/audit?type=sftp&limit=200');
+    check('type=sftp 只返回文件事件',
+      (onlySftp.json?.entries || []).length > 0 && onlySftp.json.entries.every((e) => e.event.startsWith('sftp')),
+      String((onlySftp.json?.entries || []).length));
+    const kw = await req('GET', `/api/audit?q=${encodeURIComponent('verify-' + stamp)}&limit=50`);
+    check('关键字能搜到这台测试主机', (kw.json?.entries || []).length > 0, String((kw.json?.entries || []).length));
+
+    const p1 = await req('GET', '/api/audit?limit=1');
+    const p2 = await req('GET', `/api/audit?limit=1&before=${p1.json?.next}`);
+    check('游标翻页拿到更早的一条', !!p1.json?.entries?.[0] && !!p2.json?.entries?.[0]
+      && p2.json.entries[0].ts < p1.json.entries[0].ts, `${p1.json?.entries?.[0]?.ts} → ${p2.json?.entries?.[0]?.ts}`);
+
+    // 越权：换个 uid 拿这台会话的 id 去查隧道，对外 404，但对方审计里留痕
+    const foreign = await req('GET', `/api/tunnels?sessionId=${encodeURIComponent(sid2)}`, null, { 'X-Trim-Userid': '1001' });
+    check('别人的 sessionId 对外仍是 404', foreign.status === 404 && foreign.json?.code === 'SESSION_NOT_FOUND', `status=${foreign.status}`);
+    await sleepMs(300);
+    const spy = await req('GET', '/api/audit?type=access&limit=20', null, { 'X-Trim-Userid': '1001' });
+    const denied = (spy.json?.entries || [])[0];
+    check('越权尝试写进了发起方的审计', !!denied && denied.event === 'access_denied', JSON.stringify(denied || {}).slice(0, 80));
+    check('越权记录带属主与入口', denied?.owner === UID && denied?.where === 'tunnel', `${denied?.owner}/${denied?.where}`);
+
+    const before = (await req('GET', '/api/audit?limit=1')).json?.size || 0;
+    await req('GET', '/api/audit?limit=50');
+    const after = (await req('GET', '/api/audit?limit=1')).json?.size || 0;
+    check('查询不会改动日志（只追加）', before === after, `${before} → ${after}`);
+
+    const csv = await req('GET', '/api/audit/export');
+    check('导出 CSV 200 且带文件名', csv.status === 200
+      && /text\/csv/.test(csv.headers['content-type'] || '')
+      && /attachment; filename="sshapp-audit-\d{8}\.csv"/.test(csv.headers['content-disposition'] || ''),
+      csv.headers['content-disposition']);
+    check('CSV 以 BOM 开头（Excel 不乱码）', csv.buf[0] === 0xef && csv.buf[1] === 0xbb && csv.buf[2] === 0xbf);
+    check('CSV 含会话开关两行', csv.text.includes('session_open') && csv.text.includes('session_close'));
+    await sleepMs(300);
+    const exp = await req('GET', '/api/audit?type=audit_export&limit=5');
+    check('导出本身也留痕', (exp.json?.entries || []).length > 0, String((exp.json?.entries || []).length));
+
   } finally {
     ws.close();
     await req('DELETE', `/api/hosts/${hostId}`).catch(() => {});
