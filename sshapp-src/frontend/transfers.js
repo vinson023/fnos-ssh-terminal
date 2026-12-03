@@ -394,15 +394,24 @@ window.TransferQueue = (() => {
     });
   }
 
+  const VIEWS = ['files', 'transfers', 'tunnels'];
+
   function setView(name) {
-    view = name === 'transfers' ? 'transfers' : 'files';
+    view = VIEWS.includes(name) ? name : 'files';
     for (const b of document.querySelectorAll('.panel-tabs .tab[data-view]')) {
       b.classList.toggle('is-active', b.dataset.view === view);
     }
     const files = el('files');
     const tx = el('transfers-view');
+    const tn = el('tunnels-view');
+    const foot = document.querySelector('.files-foot');
     if (files) files.hidden = view !== 'files';
     if (tx) tx.hidden = view !== 'transfers';
+    if (tn) tn.hidden = view !== 'tunnels';
+    // 底部那行是文件面板的计数，切到别的页签还挂着会让人以为隧道只有 2 条
+    if (foot) foot.hidden = view !== 'files';
+    // 隧道页的轮询只在看得见时跑：切走就该停，否则后台每秒钟白打一次接口
+    window.TunnelsPanel?.setVisible(view === 'tunnels');
     schedule();
   }
 

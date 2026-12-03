@@ -5,7 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
 <title>SSH 终端</title>
 <link rel="stylesheet" href="./vendor/xterm.css" />
-<link rel="stylesheet" href="./app.css?v=0.2.3" />
+<link rel="stylesheet" href="./app.css?v=0.2.4" />
 </head>
 <body>
 <div class="app" id="app">
@@ -82,7 +82,7 @@
     <div class="panel-tabs">
       <button class="tab is-active" data-view="files">文件</button>
       <button class="tab" data-view="transfers">传输<span class="tab-badge" id="xfer-badge" hidden>0</span></button>
-      <button class="tab" disabled>隧道</button>
+      <button class="tab" data-view="tunnels">隧道<span class="tab-badge" id="tunnel-badge" hidden>0</span></button>
       <button class="tab" disabled>命令</button>
       <span class="spacer"></span>
       <span class="files-sel" id="f-selinfo"></span>
@@ -149,6 +149,26 @@
       <div class="tx-scroll">
         <div class="tx-list" id="tx-list"></div>
         <p class="placeholder tx-empty" id="tx-empty">还没有传输任务。在「文件」里上传或下载，任务会排在这里。</p>
+      </div>
+    </div>
+
+    <!-- 隧道页签：运行态（M3-04）。数据每秒同步一次，启停即时生效。 -->
+    <div class="tunnels-view" id="tunnels-view" hidden>
+      <div class="tn-bar">
+        <button class="ghost sm" id="tn-add">新建临时隧道</button>
+        <button class="ghost sm" id="tn-refresh" title="立即刷新（打开时每秒自动刷新）">刷新</button>
+        <span class="spacer"></span>
+        <span class="tn-stat" id="tn-stat"></span>
+        <span class="tn-live" id="tn-live" title="运行状态每秒同步一次">● 实时</span>
+      </div>
+      <div class="tn-head">
+        <span>类型</span><span>监听</span><span>转发到</span>
+        <span class="num">连接</span><span class="num">上行</span><span class="num">下行</span>
+        <span>状态</span>
+      </div>
+      <div class="tn-scroll">
+        <div class="tn-list" id="tn-list"></div>
+        <p class="placeholder tn-empty" id="tn-empty">这个会话还没有隧道。隧道随会话启动、随会话结束——可以在「连接设置 → 隧道」里预先配置，也可以在这里临时开一条。</p>
       </div>
     </div>
 
@@ -447,6 +467,46 @@
   </div>
 </div>
 
+<!-- 临时隧道（运行态页签里新建，只对当前会话有效） -->
+<div class="modal modal-top" id="tunnel-new-modal" hidden>
+  <div class="modal-card small">
+    <h2>新建临时隧道</h2>
+    <p class="modal-sub">只对当前会话有效，断开连接就消失。要长期保留，请写进「连接设置 → 隧道」。</p>
+    <div class="form-row">
+      <span class="row-label">类型</span>
+      <select id="tn-kind" class="w-mid">
+        <option value="local">本地转发（-L）</option>
+        <option value="remote">远程转发（-R）</option>
+        <option value="dynamic">动态代理（-D，SOCKS5）</option>
+      </select>
+    </div>
+    <div class="form-row">
+      <span class="row-label">监听地址</span>
+      <input id="tn-listen-host" placeholder="127.0.0.1（留空即本机回环）" autocomplete="off" spellcheck="false" />
+    </div>
+    <div class="form-row">
+      <span class="row-label">监听端口</span>
+      <input id="tn-listen-port" inputmode="numeric" class="w-port" placeholder="8080" autocomplete="off" />
+    </div>
+    <div id="tn-target-wrap">
+      <div class="form-row">
+        <span class="row-label">目标主机</span>
+        <input id="tn-target-host" placeholder="127.0.0.1" autocomplete="off" spellcheck="false" />
+      </div>
+      <div class="form-row">
+        <span class="row-label">目标端口</span>
+        <input id="tn-target-port" inputmode="numeric" class="w-port" placeholder="80" autocomplete="off" />
+      </div>
+    </div>
+    <p class="hint indented" id="tn-hint">本机的程序连接监听端口，由服务器去连目标。</p>
+    <p class="ed-msg is-err" id="tn-err"></p>
+    <div class="modal-actions">
+      <button type="button" class="ghost" id="tn-cancel">取消</button>
+      <button type="button" class="primary" id="tn-save">建立</button>
+    </div>
+  </div>
+</div>
+
 <!-- 通用确认框 -->
 <div class="modal modal-top" id="confirm-modal" hidden>
   <div class="modal-card small">
@@ -508,11 +568,12 @@
 
 <script src="./vendor/xterm.js"></script>
 <script src="./vendor/addon-fit.js"></script>
-<script src="./app.js?v=0.2.0"></script>
+<script src="./app.js?v=0.2.4"></script>
 <script src="./highlight.js?v=0.2.2"></script>
 <script src="./transfer-core.js?v=0.2.3"></script>
-<script src="./transfers.js?v=0.2.3"></script>
+<script src="./transfers.js?v=0.2.4"></script>
 <script src="./editor.js?v=0.2.2"></script>
 <script src="./files.js?v=0.2.3"></script>
+<script src="./tunnels.js?v=0.2.4"></script>
 </body>
 </html>

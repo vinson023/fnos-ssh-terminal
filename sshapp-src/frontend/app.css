@@ -528,6 +528,108 @@ button.ghost:hover { background: var(--surface-2); }
 .xfer-more { font-size: 10.5px; color: var(--text-dim); padding: 2px 0; }
 .transfers { cursor: pointer; }
 
+/* ── 隧道运行态（M3-04） ─────────────────────
+ * 七列固定栅格：表头与数据行共用同一条模板，窄屏只压缩路径列，
+ * 连接数/流量始终对齐——数字跳动时列宽不能跟着跳。
+ */
+.tunnels-view {
+  flex: 1; min-height: 0; display: flex; flex-direction: column;
+  --tn-cols: 46px minmax(110px, 1fr) minmax(110px, 1.15fr) 46px 82px 82px minmax(170px, 1.35fr);
+}
+.tn-bar {
+  display: flex; align-items: center; gap: 8px;
+  padding: 5px 8px; border-bottom: 1px solid var(--border); flex: none;
+}
+.tn-bar button.sm { padding: 3px 8px; font-size: 11px; border-radius: 5px; }
+.tn-bar button.ghost:hover { background: var(--surface-2); }
+.tn-stat { font-size: 11px; color: var(--text-dim); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.tn-stat.is-err { color: var(--danger); }
+.tn-live { font-size: 10.5px; color: var(--text-dim); opacity: .45; white-space: nowrap; }
+.tn-live.is-on { color: var(--ok); opacity: .85; }
+
+.tn-head, .tn-row {
+  display: grid; grid-template-columns: var(--tn-cols);
+  gap: 0 10px; align-items: center;
+}
+.tn-head {
+  flex: none; padding: 4px 10px; border-bottom: 1px solid var(--border);
+  font-size: 10.5px; color: var(--text-dim); background: var(--surface-2);
+}
+.tn-head .num { text-align: right; }
+
+.tn-scroll { flex: 1; min-height: 0; overflow: auto; padding: 0 0 8px; }
+.tn-empty { padding: 18px 12px; line-height: 1.7; }
+
+.tn-row {
+  padding: 7px 10px; border-bottom: 1px solid var(--border);
+  font-size: 12px; position: relative;
+}
+.tn-row:last-child { border-bottom: 0; }
+.tn-row:hover { background: var(--surface-2); }
+.tn-kind {
+  display: inline-flex; align-items: center; justify-content: center;
+  width: 20px; height: 20px; border-radius: 5px;
+  font: 600 11px/1 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  background: var(--surface-2); color: var(--text-dim);
+}
+.tn-kind.is-local { background: #e8efff; color: var(--accent); }
+.tn-kind.is-remote { background: #f1ebff; color: #7c3aed; }
+.tn-kind.is-dynamic { background: #fff3e0; color: var(--warn); }
+.tn-listen, .tn-target {
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  font-size: 11.5px;
+}
+.tn-target { color: var(--text-dim); }
+.tn-num {
+  text-align: right; font-variant-numeric: tabular-nums;
+  font-size: 11.5px; line-height: 1.25;
+}
+.tn-num b { display: block; font-weight: 500; }
+.tn-num i { display: block; font-style: normal; font-size: 9.5px; color: var(--ok); }
+.tn-state { display: flex; align-items: center; gap: 5px; min-width: 0; }
+.tn-dot {
+  flex: none; width: 7px; height: 7px; border-radius: 50%;
+  background: #9ca3af;
+}
+.tn-text {
+  flex: 1; min-width: 0; font-size: 11px; color: var(--text-dim);
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.tn-act { flex: none; display: flex; gap: 4px; opacity: .45; }
+.tn-row:hover .tn-act, .tn-act:focus-within { opacity: 1; }
+.tn-btn {
+  border: 1px solid var(--border); background: transparent; color: var(--text-dim);
+  font-size: 10.5px; padding: 1px 6px; border-radius: 5px; cursor: pointer; white-space: nowrap;
+}
+.tn-btn:hover { background: var(--surface); color: var(--text); }
+
+.tn-row.is-running .tn-dot { background: var(--ok); }
+.tn-row.is-running .tn-text { color: var(--text); }
+.tn-row.is-starting .tn-dot { background: var(--warn); animation: tn-pulse 1s ease-in-out infinite; }
+.tn-row.is-starting .tn-text { color: var(--warn); }
+.tn-row.is-error .tn-dot { background: var(--danger); }
+.tn-row.is-error .tn-text { color: var(--danger); }
+.tn-row.is-error { background: #fff7f7; }
+.tn-row.is-stopped .tn-dot, .tn-row.is-disabled .tn-dot { background: #c3c7ce; }
+.tn-row.is-stopped .tn-listen, .tn-row.is-disabled .tn-listen { color: var(--text-dim); }
+
+/* 错误解释横跨整行：挤在状态格里只会被省略号吃掉 */
+.tn-note {
+  grid-column: 1 / -1; margin-top: 5px; padding: 4px 8px;
+  border-radius: 5px; font-size: 11px; line-height: 1.5;
+  background: #fdeaea; color: var(--danger);
+}
+.tn-note.is-warn { background: #fff6e5; color: #8a5a00; }
+
+@keyframes tn-pulse { 0%, 100% { opacity: 1; } 50% { opacity: .25; } }
+
+@media (max-width: 720px) {
+  .tunnels-view { --tn-cols: 40px minmax(90px, 1fr) minmax(90px, 1fr) 40px 66px 66px minmax(120px, 1fr); }
+  .tn-head, .tn-row { gap: 0 6px; padding-left: 6px; padding-right: 6px; }
+  .tn-act { display: none; }
+  .tn-row:hover .tn-act, .tn-row:focus-within .tn-act { display: flex; position: absolute; right: 6px; background: var(--surface); }
+}
+
 .files-foot {
   flex: none; padding: 3px 10px; border-top: 1px solid var(--border);
   color: var(--text-dim); font-size: 11px;

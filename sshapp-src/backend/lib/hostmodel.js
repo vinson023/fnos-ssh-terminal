@@ -27,6 +27,7 @@ export const MESSAGES = {
   jumpHostRequired: '请选择跳板机',
   targetHostRequired: '请填写目标主机',
   listenPortInvalid: '端口应为 1 到 65535',
+  targetPortInvalid: '目标端口应为 1 到 65535',
   tunnelDuplicate: '已有另一条隧道监听这个端口',
 };
 
@@ -54,6 +55,21 @@ function normalizeTunnel(t) {
     out.targetPort = asInt(t?.targetPort, 0);
   }
   return out;
+}
+
+/** 运行态页面「临时开一条隧道」用：与连接设置走同一套归一化，避免两处规则漂移。 */
+export function normalizeTunnelSpec(t) {
+  return normalizeTunnel(t);
+}
+
+/** 单条隧道的校验（连接表单与临时隧道共用）。返回错误文案，空串表示通过。 */
+export function tunnelSpecError(t) {
+  if (!(t.listenPort >= 1 && t.listenPort <= 65535)) return MESSAGES.listenPortInvalid;
+  if (t.kind !== 'dynamic') {
+    if (!t.targetHost) return MESSAGES.targetHostRequired;
+    if (!(t.targetPort >= 1 && t.targetPort <= 65535)) return MESSAGES.targetPortInvalid;
+  }
+  return '';
 }
 
 function normalizeProxy(p) {

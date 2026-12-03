@@ -17,9 +17,11 @@ import { readJson, writeJson, withLock } from './lib/store.js';
 import { SecretStore } from './lib/secrets.js';
 import { KnownHosts } from './lib/hostkey.js';
 import { openShell, connectClient, SshError } from './lib/sshsession.js';
-import { normalizeHostInput, publicHost, effectiveTerminal } from './lib/hostmodel.js';
+import {
+  normalizeHostInput, publicHost, effectiveTerminal, normalizeTunnelSpec, tunnelSpecError, MESSAGES,
+} from './lib/hostmodel.js';
 import { openTransport } from './lib/netproxy.js';
-import { startTunnels, stopTunnels } from './lib/tunnels.js';
+import { startTunnels, stopTunnels, createTunnel } from './lib/tunnels.js';
 import { collect as collectMonitor } from './lib/monitor.js';
 import { reapSessions } from './lib/reaper.js';
 import { describeSessions } from './lib/sessionview.js';
@@ -428,6 +430,10 @@ const SFTP_HTTP = {
   SFTP_TIMEOUT: 504,
   SFTP_NO_SPACE: 507,
   SFTP_FAILED: 500,
+  // 隧道（M3-04）复用同一张映射表
+  TUNNEL_NOT_FOUND: 404,
+  TUNNEL_CONFIG_READONLY: 400,
+  TUNNEL_DUPLICATE: 409,
 };
 
 function sendSftpError(res, e) {
@@ -745,6 +751,110 @@ app.post(['/api/sftp/upload', '/app/sshapp/api/sftp/upload'], ah(async (req, res
 
   await audit(ctx, { event: 'sftp_upload', sessionId, path: remote, size: written, overwrite: !!existing });
   res.json({ ok: true, path: remote, size: written });
+}));
+
+/* ───────────────────────── 隧道运行态（M3-04） ─────────────────────────
+ *
+ * 隧道跟着会话活：会话没了，隧道就没了。所以接口都以 sessionId 为入口，
+ * 和 SFTP 一致（复用同一条 SSH 连接，不二次认证）。
+ *
+ * 页面每秒钟拉一次列表拿实时流量，启停时服务端再推一帧 WS，点击后立刻有反应。
+ * 端口被占用这类致命错误留在各自的行里（status=error），单次连接失败只记
+ * lastError——隧道还在工作，不能标成红了。
+ */
+
+function snapshotTunnels(session) {
+  return (session.tunnels || []).map((t) => t.snapshot());
+}
+
+function pushTunnels(session) {
+  session.pushTunnels?.();
+}
+
+function tunnelsOf(ctx, sessionId) {
+  if (!sessionId || typeof sessionId !== 'string') {
+    throw new SshError('BAD_REQUEST', '缺少 sessionId：隧道依附于一个已打开的 SSH 会话');
+  }
+  const s = ctx.sessions.get(sessionId);
+  if (!s) throw new SshError('SESSION_NOT_FOUND', '会话不存在或已结束，请重新连接主机');
+  if (s.closed) throw new SshError('SESSION_NOT_FOUND', '会话已结束，请重新连接主机');
+  return s;
+}
+
+function findTunnel(session, id) {
+  const t = (session.tunnels || []).find((x) => x.id === id);
+  if (!t) throw new SshError('TUNNEL_NOT_FOUND', '隧道不存在或已随会话关闭');
+  return t;
+}
+
+app.get(['/api/tunnels', '/app/sshapp/api/tunnels'], ah(async (req, res) => {
+  const s = tunnelsOf(ctxFor(req.uid), req.query.sessionId);
+  res.json({ sessionId: s.id, tunnels: snapshotTunnels(s) });
+}));
+
+// 临时开一条：不写回连接设置，会话结束就没了。用于"我只是想现在转发一下"。
+app.post(['/api/tunnels', '/app/sshapp/api/tunnels'], ah(async (req, res) => {
+  const ctx = ctxFor(req.uid);
+  const b = req.body || {};
+  const s = tunnelsOf(ctx, b.sessionId);
+  const spec = normalizeTunnelSpec(b.tunnel || {});
+
+  const bad = tunnelSpecError(spec);
+  if (bad) throw new SshError('BAD_REQUEST', bad);
+
+  const host = spec.listenHost || '127.0.0.1';
+  const dup = (s.tunnels || []).find((t) => (
+    (t.status === 'running' || t.status === 'starting')
+    && (t.spec.listenHost || '127.0.0.1') === host
+    && Number(t.spec.listenPort) === Number(spec.listenPort)
+  ));
+  if (dup) {
+    throw new SshError('TUNNEL_DUPLICATE', `${host}:${spec.listenPort} 已经被这个会话里的另一条隧道占用`);
+  }
+
+  const t = createTunnel(s.client, spec, { origin: 'adhoc', onEvent: () => pushTunnels(s) });
+  s.tunnels.push(t);
+  t.start();
+  pushTunnels(s);
+  await audit(ctx, {
+    event: 'tunnel_start', sessionId: s.id, tunnel: t.describe, id: t.id, origin: 'adhoc',
+  });
+  res.json({ tunnel: t.snapshot(), tunnels: snapshotTunnels(s) });
+}));
+
+function tunnelAction(action) {
+  return ah(async (req, res) => {
+    const ctx = ctxFor(req.uid);
+    const s = tunnelsOf(ctx, req.query.sessionId || req.body?.sessionId);
+    const t = findTunnel(s, req.params.id);
+    if (action === 'start') t.start();
+    else if (action === 'stop') t.stop();
+    else t.restart();
+    pushTunnels(s);
+    await audit(ctx, {
+      event: `tunnel_${action}`, sessionId: s.id, tunnel: t.describe, id: t.id, origin: t.origin,
+    });
+    res.json({ tunnel: t.snapshot(), tunnels: snapshotTunnels(s) });
+  });
+}
+
+for (const action of ['start', 'stop', 'restart']) {
+  app.post([`/api/tunnels/:id/${action}`, `/app/sshapp/api/tunnels/:id/${action}`], tunnelAction(action));
+}
+
+// 只能删临时的：配置里的隧道归连接设置管，页面上一删就没法恢复了
+app.delete(['/api/tunnels/:id', '/app/sshapp/api/tunnels/:id'], ah(async (req, res) => {
+  const ctx = ctxFor(req.uid);
+  const s = tunnelsOf(ctx, req.query.sessionId || req.body?.sessionId);
+  const t = findTunnel(s, req.params.id);
+  if (t.origin !== 'adhoc') {
+    throw new SshError('TUNNEL_CONFIG_READONLY', '这条隧道来自连接设置，请到「连接设置 → 隧道」里删除');
+  }
+  t.stop();
+  s.tunnels = (s.tunnels || []).filter((x) => x !== t);
+  pushTunnels(s);
+  await audit(ctx, { event: 'tunnel_remove', sessionId: s.id, tunnel: t.describe, id: t.id });
+  res.json({ ok: true, tunnels: snapshotTunnels(s) });
 }));
 
 
@@ -1173,6 +1283,10 @@ async function doOpen(ws, ctx, d) {
   ctx.sessions.set(session.id, session);
   session.view = ws;
   session.detachedAt = null;
+  session.pushTunnels = () => send(session.view || ws, 'tunnels', {
+    sessionId: session.id,
+    tunnels: snapshotTunnels(session),
+  });
 
   session.onData((chunk) => {
     // 输出必须跟着「当前视图」走，而不是开会话时那个 ws：
@@ -1195,14 +1309,13 @@ async function doOpen(ws, ctx, d) {
     ctx.sessions.delete(session.id);
   });
 
-  // 隧道：已启用的随会话启动（通知放在 ready 之后，前端此时才知道 sessionId）
-  let startedTunnels = [];
+  // 隧道：全部按配置建出来（含 disabled 的，运行态页面要能就地打开），
+  // 已启用的立即启动。错误除了推 WS，也留在各自的行里——终端里那行黄字
+  // 滚两屏就找不到了。
   if (Array.isArray(host.tunnels) && host.tunnels.length) {
-    session.tunnels = startTunnels(session.client, host.tunnels, (e) => {
-      send(session.view || ws, 'tunnelError', { sessionId: session.id, message: e.message || String(e) });
-    });
-    startedTunnels = session.tunnels.map((t) => ({ kind: t.kind, describe: t.describe }));
+    session.tunnels = startTunnels(session.client, host.tunnels, () => pushTunnels(session));
   }
+  const tunnelList = snapshotTunnels(session);
 
   // 服务器监控：noMonitor 为 true 时跳过（部分跳板机不允许额外通道）
   if (!host.noMonitor) startMonitor(session);
@@ -1234,8 +1347,8 @@ async function doOpen(ws, ctx, d) {
     via: tr.via,
   });
 
-  if (startedTunnels.length) {
-    send(ws, 'tunnels', { sessionId: session.id, tunnels: startedTunnels });
+  if (tunnelList.length) {
+    send(ws, 'tunnels', { sessionId: session.id, tunnels: tunnelList });
   }
 }
 

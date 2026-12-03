@@ -267,6 +267,147 @@ async function main() {
     const hostsRaw = await req('GET', '/api/hosts');
     const h = (hostsRaw.json?.hosts || []).find((x) => x.id === hostId);
     check('hosts 接口不回传密码', !!h && !('password' in h) && !('privateKey' in h), JSON.stringify(Object.keys(h || {})));
+
+    /* ── 隧道运行态（M3-04）：真 sshd，三类各连一次 ──
+     * 目标统一取这台机器自己的 sshd：连上就该收到 SSH- 开头的 banner，
+     * 比"端口能连上"更能证明流量真的走到了目标。 */
+    console.log('\n隧道运行态');
+    const sleepMs = (ms) => new Promise((r) => setTimeout(r, ms));
+
+    async function pickPort() {
+      for (let i = 0; i < 40; i += 1) {
+        const p = 20000 + Math.floor(Math.random() * 20000);
+        const ok = await new Promise((resolve) => {
+          const s = net.createServer();
+          s.once('error', () => resolve(false));
+          s.listen(p, '127.0.0.1', () => s.close(() => resolve(true)));
+        });
+        if (ok) return p;
+      }
+      throw new Error('找不到空闲端口');
+    }
+
+    const busyPort = await pickPort();
+    const busySrv = net.createServer((s) => s.end());
+    await new Promise((r) => busySrv.listen(busyPort, '127.0.0.1', r));
+    const pL = await pickPort();
+    const pR = await pickPort();
+    const pD = await pickPort();
+
+    const put = await req('PUT', `/api/hosts/${hostId}`, JSON.stringify({
+      name: `verify-${stamp}`, host: TARGET, port: SSH_PORT, username: USER,
+      auth: 'password', password: PW, noRememberPassword: true,
+      tunnels: [
+        { kind: 'local', listenHost: '127.0.0.1', listenPort: pL, targetHost: '127.0.0.1', targetPort: SSH_PORT },
+        { kind: 'remote', listenHost: '127.0.0.1', listenPort: pR, targetHost: '127.0.0.1', targetPort: SSH_PORT },
+        { kind: 'dynamic', listenHost: '127.0.0.1', listenPort: pD },
+        { kind: 'local', listenHost: '127.0.0.1', listenPort: busyPort, targetHost: '127.0.0.1', targetPort: SSH_PORT },
+      ],
+    }), JSONH);
+    check('主机加上 4 条隧道配置', put.status === 200, put.text.slice(0, 120));
+
+    // 隧道在会话打开时启动，所以必须重开一次会话
+    send('close', { sessionId: sid });
+    await sleepMs(500);
+    frames.length = 0;
+    send('open', { hostId, cols: 120, rows: 32, trust: true });
+    const opened2 = await waitFor((f) => f.t === 'ready' && f.d.sessionId);
+    const sid2 = opened2.d.sessionId;
+    const q2 = (extra) => `?sessionId=${encodeURIComponent(sid2)}${extra ? `&${extra}` : ''}`;
+    check('重开会话', !!sid2, sid2);
+
+    const tunnel = async (id) => {
+      const r = await req('GET', `/api/tunnels${q2()}`);
+      return (r.json?.tunnels || []).find((t) => t.id === id);
+    };
+    const untilTunnel = async (id, pred, ms = 5000) => {
+      const end = Date.now() + ms;
+      while (Date.now() < end) {
+        const t = await tunnel(id);
+        if (t && pred(t)) return t;
+        await sleepMs(100);
+      }
+      return null;
+    };
+
+    frames.length = 0;
+    const list = await req('GET', `/api/tunnels${q2()}`);
+    check('隧道列表 4 条（含未启用的失败项）', (list.json?.tunnels || []).length === 4, String((list.json?.tunnels || []).length));
+    check('WS 推送过隧道状态', frames.some((f) => f.t === 'tunnels') || (await untilTunnel('c1', (t) => t.status === 'running')) !== null);
+
+    const c1 = await untilTunnel('c1', (t) => t.status === 'running');
+    check('-L 隧道启动', !!c1, c1?.error?.message || c1?.status);
+    const c2 = await untilTunnel('c2', (t) => t.status === 'running' || t.status === 'error');
+    check('-R 隧道有结论（运行或明确报错）', !!c2 && (c2.status === 'running' || !!c2.error?.message), `${c2?.status} ${c2?.error?.message || ''}`);
+    const c3 = await untilTunnel('c3', (t) => t.status === 'running');
+    check('-D 隧道启动', !!c3, c3?.error?.message || c3?.status);
+    const c4 = await untilTunnel('c4', (t) => t.status === 'error');
+    check('端口被占用 → 行内给出原因', !!c4?.error && c4.error.message.includes('已被占用'), c4?.error?.message);
+    check('错误里带端口号，便于定位', String(c4?.error?.message || '').includes(String(busyPort)));
+
+    const readLine = (port) => new Promise((resolve) => {
+      const s = net.connect(port, '127.0.0.1');
+      let buf = '';
+      const done = (v) => { s.destroy(); resolve(v); };
+      const timer = setTimeout(() => done(buf), 3000);
+      s.on('connect', () => {});
+      s.on('data', (c) => {
+        buf += c.toString('utf8');
+        if (buf.includes('\n') || buf.length > 120) { clearTimeout(timer); done(buf); }
+      });
+      s.on('error', () => { clearTimeout(timer); done(''); });
+    });
+
+    const bannerL = await readLine(pL);
+    check('-L：连监听端口拿到 sshd banner', /^SSH-/.test(bannerL.trim()), bannerL.trim().slice(0, 40));
+    await sleepMs(400);
+    const l1 = await tunnel('c1');
+    check('-L：连接数与上下行有读数', l1.totalConns >= 1 && l1.up > 0 && l1.down > 0, `conns=${l1.conns} total=${l1.totalConns} up=${l1.up} down=${l1.down}`);
+
+    if (c2?.status === 'running') {
+      const bannerR = await readLine(pR);
+      check('-R：连服务器上的端口也通', /^SSH-/.test(bannerR.trim()), bannerR.trim().slice(0, 40));
+    } else {
+      check('-R：sshd 拒绝转发时提示可读', /AllowTcpForwarding|GatewayPorts/.test(c2?.error?.message || ''), c2?.error?.message);
+    }
+
+    const socksBanner = await new Promise((resolve) => {
+      const s = net.connect(pD, '127.0.0.1');
+      let buf = Buffer.alloc(0);
+      let stage = 'greet';
+      const done = (v) => { s.destroy(); resolve(v); };
+      const timer = setTimeout(() => done(''), 4000);
+      s.on('connect', () => s.write(Buffer.from([0x05, 0x01, 0x00])));
+      s.on('data', (c) => {
+        buf = Buffer.concat([buf, c]);
+        if (stage === 'greet' && buf.length >= 2) {
+          if (buf[0] !== 0x05 || buf[1] !== 0x00) { clearTimeout(timer); return done(''); }
+          buf = buf.subarray(2);
+          stage = 'reply';
+          const req = Buffer.from([0x05, 0x01, 0x00, 0x01, 127, 0, 0, 1, 0, 0]);
+          req.writeUInt16BE(SSH_PORT, 8);
+          return s.write(req);
+        }
+        if (stage === 'reply' && buf.length >= 10) {
+          if (buf[1] !== 0x00) { clearTimeout(timer); return done(''); }
+          buf = buf.subarray(10);
+          stage = 'banner';
+        }
+        if (stage === 'banner' && buf.length) { clearTimeout(timer); return done(buf.toString('utf8')); }
+        return undefined;
+      });
+      s.on('error', () => { clearTimeout(timer); done(''); });
+    });
+    check('-D：经 SOCKS5 拿到 sshd banner', /SSH-/.test(socksBanner), socksBanner.slice(0, 40));
+
+    const stop = await req('POST', `/api/tunnels/c1/stop${q2()}`, JSON.stringify({ sessionId: sid2 }), JSONH);
+    check('停止接口 200 且状态为 stopped', stop.status === 200 && stop.json?.tunnel?.status === 'stopped', stop.json?.tunnel?.status);
+    const down = await readLine(pL);
+    check('停止后端口不再转发', down === '', JSON.stringify(down.slice(0, 20)));
+    const restart = await req('POST', `/api/tunnels/c1/restart${q2()}`, JSON.stringify({ sessionId: sid2 }), JSONH);
+    check('重启后恢复', restart.status === 200 && ['running', 'starting'].includes(restart.json?.tunnel?.status), restart.json?.tunnel?.status);
+    busySrv.close();
+
   } finally {
     ws.close();
     await req('DELETE', `/api/hosts/${hostId}`).catch(() => {});

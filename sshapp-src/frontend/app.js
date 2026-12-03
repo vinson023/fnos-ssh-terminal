@@ -145,6 +145,8 @@ function handle(t, d) {
         $('btn-reconnect').hidden = false;
         $('btn-close').hidden = true;
         window.FilesPanel?.onSessionGone();
+        window.TunnelsPanel?.onSessionGone();
+        state.tunnelSeen = new Set();
       }
       loadSessions().catch(() => {});
       break;
@@ -169,7 +171,10 @@ function handle(t, d) {
       if (d.sessionId === state.sessionId) renderMonitor(d);
       break;
     case 'tunnels':
-      if (d.sessionId === state.sessionId) onTunnelsStarted(d.tunnels || []);
+      if (d.sessionId === state.sessionId) {
+        window.TunnelsPanel?.onPush?.(d.tunnels || []);
+        onTunnelsStarted(d.tunnels || []);
+      }
       break;
     case 'tunnelError':
       if (d.sessionId === state.sessionId) {
@@ -252,17 +257,38 @@ function resetMonitor() {
   }
 }
 
+/* 隧道帧在会话生命周期里会推很多次（连接建立/关闭都推），终端里只该播报一次，
+ * 否则用户每转一个连接就被刷一屏。后续变化看「隧道」页签。 */
 function onTunnelsStarted(list) {
   if (!list.length) return;
-  const desc = list.map((t) => t.describe).filter(Boolean).join('，');
-  $('m-arch').textContent = `隧道 ${list.length}`;
-  $('m-arch').title = desc;
-  term.writeln(`\r\n\x1b[36m[隧道] 已启动 ${list.length} 条：${desc}\x1b[0m`);
+  const seen = state.tunnelSeen || (state.tunnelSeen = new Set());
+  // 只播报有结论的：刚刚建出来还是 starting，等它 running / error 再说话
+  const fresh = list.filter((t) => !seen.has(t.id) && (t.status === 'running' || t.status === 'error'));
+  if (!fresh.length) return;
+  for (const t of fresh) seen.add(t.id);
+
+  const running = fresh.filter((t) => t.status === 'running');
+  const failed = fresh.filter((t) => t.status === 'error');
+  const desc = running.map((t) => t.describe).filter(Boolean).join('，');
+  if (running.length) {
+    const total = list.filter((t) => t.status === 'running' || t.status === 'starting').length;
+    $('m-arch').textContent = `隧道 ${total}`;
+    $('m-arch').title = desc;
+    term.writeln(`\r\n\x1b[36m[隧道] 已启动 ${running.length} 条：${desc}\x1b[0m`);
+  }
+  // 失败的那几条写在行里，但用户多半正盯着终端，这里也得提一句去哪看
+  for (const t of failed) {
+    term.writeln(`\r\n\x1b[33m[隧道] ${t.listen} 未启动：${t.error?.message || '启动失败'}\x1b[0m`);
+  }
+  if (failed.length) {
+    term.writeln('\x1b[33m[隧道] 详情在右下「隧道」页签\x1b[0m');
+  }
 }
 
 function onSessionReady(d, replay) {
   state.sessionId = d.sessionId;
   state.pendingAttach = null;
+  state.tunnelSeen = new Set();
   if (replay) {
     // 回放缓冲有上限，超了就只留最近一段；不提示的话用户会以为中间输出丢了
     if (d.truncated) term.writeln('\x1b[33m[续接] 历史输出超过缓冲上限，仅显示最近一段\x1b[0m');
@@ -286,6 +312,7 @@ function onSessionReady(d, replay) {
   // 文件面板依附于会话（复用同一条 SSH 连接）。首次连上自动展开一次，
   // 否则 220px 的面板只有三行，用户根本注意不到这个功能存在。
   window.FilesPanel?.setSession(d.sessionId);
+  window.TunnelsPanel?.setSession(d.sessionId);
   if (!filesAutoOpened) {
     filesAutoOpened = true;
     window.FilesPanel?.setExpanded(true);

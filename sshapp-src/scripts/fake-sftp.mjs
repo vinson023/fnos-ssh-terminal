@@ -10,6 +10,7 @@
 //   · /secret 一律 PERMISSION_DENIED，用来验证 403 映射
 //   · MKDIR 时把 S_IFDIR 或进 mode（客户端只传权限位）
 import ssh2 from 'ssh2';
+import net from 'node:net';
 
 const { Server, utils } = ssh2;
 const { STATUS_CODE } = utils.sftp;
@@ -112,6 +113,28 @@ export function startFakeSsh(fsdb, { port = 18331, failTimes = {} } = {}) {
     client.on('error', () => { /* 清理阶段的对端重置，测试不关心 */ });
     client.on('authentication', (ctx) => ctx.accept());
     client.on('ready', () => {
+      // direct-tcpip：隧道（-L / -D）靠它把流量送出去。真去连目标，才能验证
+      // "上下行算在哪一侧""停止后连接是否真断"这类语义。
+      client.on('tcpip', (accept, reject, info) => {
+        let stream;
+        try {
+          stream = accept();
+        } catch {
+          return;
+        }
+        const sock = net.connect(info.destPort, info.destIP);
+        stats.tcpip = (stats.tcpip || 0) + 1;
+        sock.on('connect', () => {
+          sock.pipe(stream).pipe(sock);
+          const bye = () => { sock.destroy(); stream.destroy?.(); };
+          stream.on('close', bye);
+          sock.on('close', bye);
+          sock.on('error', bye);
+          stream.on('error', bye);
+        });
+        sock.on('error', () => stream.destroy?.());
+      });
+
       client.on('session', (accept) => {
         const sess = accept();
         sess.on('pty', (a) => a && a());
