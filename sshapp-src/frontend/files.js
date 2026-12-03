@@ -415,6 +415,7 @@ window.FilesPanel = (() => {
     el('f-rename').disabled = !hasSel;
     el('f-chmod').disabled = !hasSel;
     el('f-remove').disabled = !hasSel;
+    el('f-edit').disabled = !hasSel || S.sel.type === 'dir';
     el('f-upload-btn').classList.toggle('is-busy', S.busy);
 
     const s = el('f-selinfo');
@@ -434,13 +435,20 @@ window.FilesPanel = (() => {
 
   /* ── 操作 ───────────────────────────────── */
 
+  /**
+   * 双击的语义：目录进入，文件用编辑器打开（M4-05）。
+   * 二进制 / 超限的文件由编辑器自己去提示并提供下载，这里不做二次判断——
+   * 判断依据（编码、2MB 上限）只有服务端知道，前端猜一遍必然和服务端不一致。
+   */
   async function openEntry(e) {
-    if (e.type === 'dir') await loadDir(e.path);
-    else if (e.type === 'file') download(e);
-    else if (e.type === 'symlink' && e.linkTarget) {
-      // 断链点不开；正常的链接按目标类型处理
-      if (e.broken) return;
+    if (e.type === 'dir') {
       await loadDir(e.path);
+      return;
+    }
+    if (e.broken) return;
+    if (e.type === 'file' || (e.type === 'symlink' && e.linkTarget)) {
+      if (window.FileEditor) await window.FileEditor.open(e);
+      else download(e);
     }
   }
 
@@ -723,6 +731,7 @@ window.FilesPanel = (() => {
     el('f-refresh').onclick = () => refresh();
     el('f-mkdir').onclick = () => mkdir();
     el('f-download').onclick = () => download(S.sel);
+    el('f-edit').onclick = () => openEntry(S.sel);
     el('f-rename').onclick = () => rename();
     el('f-chmod').onclick = () => chmod();
     el('f-remove').onclick = () => remove();
@@ -782,6 +791,9 @@ window.FilesPanel = (() => {
       } else if (ev.key === 'Backspace' && S.path) {
         ev.preventDefault();
         loadDir(parentOf(S.path));
+      } else if (ev.key === 'Enter' && S.sel) {
+        ev.preventDefault();
+        openEntry(S.sel);
       }
     });
     el('files').tabIndex = 0;
@@ -809,9 +821,16 @@ window.FilesPanel = (() => {
     clear,
     refresh,
     setExpanded,
+    /** 编辑器保存后要刷新列表里的大小/时间，也要读当前会话的 sessionId */
+    get sessionId() {
+      return S.sessionId;
+    },
+    setStatus,
+    download,
     /** 会话结束后清空面板，避免对着一个死 sessionId 一直报 404 */
     onSessionGone() {
       if (!S.sessionId) return;
+      window.FileEditor?.onSessionGone?.();
       clear();
     },
     get path() {

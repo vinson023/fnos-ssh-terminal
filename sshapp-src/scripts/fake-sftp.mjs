@@ -133,8 +133,19 @@ export function startFakeSsh(fsdb, { port = 18331 } = {}) {
         // 统一模拟一个"没权限"的区域，用来验证 403 映射
         const guarded = (p) => resolve(p) === '/secret' || resolve(p).startsWith('/secret/');
 
+        // realpath 必须解开符号链接（OpenSSH 的 realpath 就是 canonicalize）：
+        // 只回显输入路径的话，"先 realpath 再写"的代码在真机上对、在替身上错
+        const canon = (abs, depth = 0) => {
+          const node = nodeAt(fsdb, abs);
+          if (!node || node.type !== 'link' || depth > 8) return abs;
+          const t = node.target.startsWith('/')
+            ? node.target
+            : `${abs.slice(0, abs.lastIndexOf('/')) || ''}/${node.target}`;
+          return canon(t, depth + 1);
+        };
+
         srv.on('REALPATH', (reqid, p) => {
-          const abs = resolve(p);
+          const abs = canon(resolve(p));
           srv.name(reqid, [{ filename: abs, longname: abs, attrs: {} }]);
         });
 
@@ -211,7 +222,9 @@ export function startFakeSsh(fsdb, { port = 18331 } = {}) {
           const trunc = (flags & 0x00000010) !== 0;
           const excl = (flags & 0x00000020) !== 0;
 
-          let node = nodeAt(fsdb, abs);
+          // open(2) 跟随符号链接：真实 sshd 上 cat /tmp/link 读的是目标，
+          // 替身不照做的话，"经链接编辑"这类用例会被假服务器误判成失败
+          let node = follow(abs);
           if (!node) {
             if (!creat) return srv.status(reqid, STATUS_CODE.NO_SUCH_FILE);
             const { parent, name } = parentOf(fsdb, abs);
@@ -289,7 +302,16 @@ export function startFakeSsh(fsdb, { port = 18331 } = {}) {
           const b = resolve(to);
           const node = nodeAt(fsdb, a);
           if (!node) return srv.status(reqid, STATUS_CODE.NO_SUCH_FILE);
-          if (nodeAt(fsdb, b)) return srv.status(reqid, STATUS_CODE.FAILURE); // 多数服务器拒绝覆盖
+          const existing = nodeAt(fsdb, b);
+          if (existing) {
+            // POSIX rename 语义：目标是文件时原子覆盖（OpenSSH 的 sftp-server
+            // 就是这么做的，编辑器保存依赖它）；目录不覆盖，避免造出悬空子树
+            if (node.type !== 'file' || existing.type !== 'file') {
+              return srv.status(reqid, STATUS_CODE.FAILURE);
+            }
+            const victim = parentOf(fsdb, b);
+            victim.parent.children.delete(victim.name);
+          }
           const { parent, name } = parentOf(fsdb, a);
           if (!parent) return srv.status(reqid, STATUS_CODE.NO_SUCH_FILE);
           parent.children.delete(name);

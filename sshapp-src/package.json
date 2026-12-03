@@ -17,7 +17,9 @@
     "test:reclaim": "node scripts/test-session-reclaim.mjs",
     "test:cred": "node scripts/test-credentials.mjs",
     "test:id": "node scripts/test-identity.mjs",
-    "verify:ui": "node scripts/shot-files.mjs"
+    "verify:ui": "node scripts/shot-files.mjs && node scripts/shot-editor.mjs",
+    "verify:files": "node scripts/shot-files.mjs",
+    "verify:editor": "node scripts/shot-editor.mjs"
   },
   "dependencies": {
     "@xterm/addon-fit": "^0.10.0",

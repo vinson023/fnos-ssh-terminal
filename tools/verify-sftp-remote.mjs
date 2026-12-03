@@ -7,6 +7,7 @@ import net from 'node:net';
 import crypto from 'node:crypto';
 
 import WS from '/vol1/@appcenter/sshapp/server/node_modules/ws/index.js';
+import iconv from '/vol1/@appcenter/sshapp/server/node_modules/iconv-lite/lib/index.js';
 
 const SOCK = process.env.SOCK || '/vol1/@appcenter/sshapp/app.sock';
 const UID = process.env.UID_HDR || '1000';
@@ -140,6 +141,61 @@ async function main() {
     check('overwrite=1 才覆盖', over.status === 200);
     const dl2 = await req('GET', `/api/sftp/download${q(`&path=${encodeURIComponent(`${DIR}/${smallName}`)}`)}`);
     check('覆盖后内容已更新', dl2.text === 'overwritten\n', JSON.stringify(dl2.text));
+
+    // ── 远程编辑器（M4-05）：读 → 改 → 存 → 冲突 → 编码回写 ──
+    const editPath = `${DIR}/${smallName}`;
+    const JSONH = { 'Content-Type': 'application/json' };
+    // 覆盖上传会新建 inode（权限回到 644），所以先单独设 600，再验证编辑器保存是否保留它
+    await req('POST', '/api/sftp/chmod', JSON.stringify({ sessionId: sid, path: editPath, mode: '600' }), JSONH);
+    const rt = await req('GET', `/api/sftp/read-text${q(`&path=${encodeURIComponent(editPath)}`)}`);
+    check('read-text 返回文本、编码与 hash', rt.status === 200 && rt.json?.text === 'overwritten\n'
+      && /^[0-9a-f]{64}$/.test(rt.json?.hash || ''), `${rt.json?.encoding}/${rt.json?.eol}`);
+
+    const edited = '真机保存\n第二行\n';
+    const sv = await req('POST', '/api/sftp/write-text', JSON.stringify({
+      sessionId: sid, path: editPath, text: edited, encoding: rt.json.encoding, eol: rt.json.eol, baseHash: rt.json.hash,
+    }), JSONH);
+    check('write-text 保存成功', sv.status === 200 && sv.json?.size === Buffer.byteLength(edited), sv.text.slice(0, 120));
+
+    const dl3 = await req('GET', `/api/sftp/download${q(`&path=${encodeURIComponent(editPath)}`)}`);
+    check('编辑器保存后字节逐字一致', dl3.text === edited, JSON.stringify(dl3.text));
+    const st3 = await req('GET', `/api/sftp/stat${q(`&path=${encodeURIComponent(editPath)}`)}`);
+    check('保存后权限仍是 600', st3.json?.entry?.mode === '600', st3.json?.entry?.mode);
+
+    const stale = await req('POST', '/api/sftp/write-text', JSON.stringify({
+      sessionId: sid, path: editPath, text: 'stale\n', encoding: 'utf8', baseHash: rt.json.hash,
+    }), JSONH);
+    check('过期 hash → 409 不覆盖', stale.status === 409 && stale.json?.code === 'SFTP_CONFLICT', stale.text.slice(0, 100));
+    const forced = await req('POST', '/api/sftp/write-text', JSON.stringify({
+      sessionId: sid, path: editPath, text: 'forced\n', encoding: 'utf8', baseHash: rt.json.hash, force: true,
+    }), JSONH);
+    check('force=true 才允许覆盖', forced.status === 200, forced.text.slice(0, 100));
+
+    // GB18030 文件：读回来不能乱码，存回去不能变成 UTF-8 混写
+    const gbkName = 'gbk-配置.ini';
+    const gbkText = '名称=真机\n编码=GB18030\n';
+    const gbkBody = iconv.encode(gbkText, 'gb18030');
+    const gbkPath = `${DIR}/${gbkName}`;
+    await req('POST', `/api/sftp/upload${q(`&path=${encodeURIComponent(DIR)}&name=${encodeURIComponent(gbkName)}`)}`, gbkBody, { 'Content-Type': 'application/octet-stream' });
+    const g = await req('GET', `/api/sftp/read-text${q(`&path=${encodeURIComponent(gbkPath)}`)}`);
+    check('GB18030 文件识别并正确解码', g.json?.encoding === 'gb18030' && g.json?.text === gbkText, `${g.json?.encoding} ${JSON.stringify(g.json?.text)}`);
+    const gsave = await req('POST', '/api/sftp/write-text', JSON.stringify({
+      sessionId: sid, path: gbkPath, text: g.json.text, encoding: 'gb18030', eol: g.json.eol, baseHash: g.json.hash,
+    }), JSONH);
+    check('按 GB18030 写回成功', gsave.status === 200, gsave.text.slice(0, 100));
+    const gback = await req('GET', `/api/sftp/download${q(`&path=${encodeURIComponent(gbkPath)}`)}`);
+    check('写回仍是 GB18030 字节', gback.buf.equals(gbkBody), `${gback.buf.length}B`);
+
+    // 二进制：编辑入口必须拒绝，而不是把乱码塞进 textarea
+    const binPath = `${DIR}/bin.dat`;
+    await req('POST', `/api/sftp/upload${q(`&path=${encodeURIComponent(DIR)}&name=bin.dat`)}`, Buffer.from([0x7f, 0x45, 0x4c, 0x46, 0x00, 0x01]), { 'Content-Type': 'application/octet-stream' });
+    const bin = await req('GET', `/api/sftp/read-text${q(`&path=${encodeURIComponent(binPath)}`)}`);
+    check('二进制文件 → 415 SFTP_BINARY', bin.status === 415 && bin.json?.code === 'SFTP_BINARY', bin.text.slice(0, 100));
+
+    // 原子写不能留临时文件
+    const lsDir = await req('GET', `/api/sftp/list${q(`&path=${encodeURIComponent(DIR)}`)}`);
+    check('没有残留 .sshapp-*.tmp', !(lsDir.json?.entries || []).some((e) => /\.sshapp-.*\.tmp$/.test(e.name)),
+      (lsDir.json?.entries || []).map((e) => e.name).join(','));
 
     const rm = await req('POST', '/api/sftp/remove', JSON.stringify({ sessionId: sid, path: DIR, recursive: true }), { 'Content-Type': 'application/json' });
     check('递归删除清理干净', rm.status === 200, rm.text.slice(0, 100));

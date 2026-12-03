@@ -5,7 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
 <title>SSH 终端</title>
 <link rel="stylesheet" href="./vendor/xterm.css" />
-<link rel="stylesheet" href="./app.css?v=0.2.0" />
+<link rel="stylesheet" href="./app.css?v=0.2.1" />
 </head>
 <body>
 <div class="app" id="app">
@@ -101,6 +101,7 @@
         </label>
         <button class="ghost sm" id="f-mkdir">新建文件夹</button>
         <button class="ghost sm" id="f-download" disabled>下载</button>
+        <button class="ghost sm" id="f-edit" disabled>编辑</button>
         <button class="ghost sm" id="f-rename" disabled>重命名</button>
         <button class="ghost sm" id="f-chmod" disabled>权限</button>
         <button class="ghost sm danger-btn" id="f-remove" disabled>删除</button>
@@ -362,6 +363,41 @@
   </div>
 </div>
 
+<!-- 远程文本编辑器（双击文件打开） -->
+<div class="modal modal-top" id="editor-modal" hidden>
+  <div class="modal-card ed-card">
+    <div class="ed-head">
+      <span class="fi fi-file" id="ed-icon"></span>
+      <h2 id="ed-name">文件</h2>
+      <span class="ed-path mono" id="ed-path"></span>
+      <span class="spacer"></span>
+      <button class="ghost sm" id="ed-download" title="下载到本地">下载</button>
+      <button class="ghost sm" id="ed-reload" title="从远端重新读取">重新加载</button>
+      <button class="primary sm" id="ed-save" disabled>保存</button>
+      <button class="icon-btn" id="ed-close" title="关闭（Esc）">✕</button>
+    </div>
+
+    <div class="ed-conflict" id="ed-conflict" hidden>
+      <span id="ed-conflict-text"></span>
+      <span class="spacer"></span>
+      <button class="ghost sm" id="ed-reload2">重新加载</button>
+      <button class="ghost sm danger-btn" id="ed-force">仍然覆盖</button>
+    </div>
+
+    <div class="ed-body">
+      <div class="ed-gutter" id="ed-gutter"><pre id="ed-nums"></pre></div>
+      <textarea id="ed-text" spellcheck="false" autocomplete="off" autocapitalize="off" wrap="off"></textarea>
+    </div>
+
+    <div class="ed-foot">
+      <span class="ed-msg" id="ed-msg"></span>
+      <span class="spacer"></span>
+      <span class="dim mono" id="ed-cursor">行 1，列 1</span>
+      <span class="dim small" id="ed-meta"></span>
+    </div>
+  </div>
+</div>
+
 <!-- 通用确认框 -->
 <div class="modal modal-top" id="confirm-modal" hidden>
   <div class="modal-card small">
@@ -424,6 +460,7 @@
 <script src="./vendor/xterm.js"></script>
 <script src="./vendor/addon-fit.js"></script>
 <script src="./app.js?v=0.2.0"></script>
-<script src="./files.js?v=0.2.0"></script>
+<script src="./editor.js?v=0.2.1"></script>
+<script src="./files.js?v=0.2.1"></script>
 </body>
 </html>

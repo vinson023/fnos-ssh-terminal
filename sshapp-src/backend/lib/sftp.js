@@ -12,6 +12,8 @@
 //     ② 拒绝 `..` 越过根目录——`/..` 这种路径各服务器解释不一，直接拒绝；
 //     ③ 保证返回给前端的路径是规范化的，避免 UI 里出现 `/a//b/../c` 这种
 //        每次点击都变化的路径，导致面包屑和缓存错乱。
+import { randomBytes } from 'node:crypto';
+
 import { SshError } from './sshsession.js';
 
 const MAX_PATH = 4096;
@@ -540,6 +542,126 @@ export class SftpService {
     const bits = parseMode(mode);
     await this._call('setstat', target, { mode: bits });
     return { ok: true, path: target, mode: bits.toString(8).padStart(3, '0') };
+  }
+
+  /**
+   * 把整个文件读进内存（编辑器、保存前比对哈希用）。
+   *
+   * 和下载流不同，这里必须先把大小卡死：调用方要的是一份完整文本，
+   * 读到一半发现超限再中断，内存已经吃进去了。所以先 stat 再决定。
+   */
+  async readBuffer(p, { maxBytes = Infinity } = {}) {
+    const target = await this._resolvePath(p);
+    const st = await this._call('stat', target);
+    const size = Number(st?.size) || 0;
+    if (size > maxBytes) {
+      throw new SshError('SFTP_TOO_LARGE', `文件超过读取上限（${size} > ${maxBytes} 字节）`, {
+        path: target,
+        size,
+        limit: maxBytes,
+      });
+    }
+
+    const stream = await this._untilReady(
+      this.sftp.createReadStream(target, { autoClose: true, highWaterMark: READ_CHUNK }),
+      'open',
+      target
+    );
+
+    return new Promise((resolve, reject) => {
+      const chunks = [];
+      let got = 0;
+      let done = false;
+      const fail = (e) => {
+        if (done) return;
+        done = true;
+        try {
+          stream.destroy();
+        } catch {
+          /* ignore */
+        }
+        reject(e);
+      };
+      stream.on('data', (chunk) => {
+        got += chunk.length;
+        // 远端报的大小可能不准（读的过程中被别人追加），兜一层
+        if (got > maxBytes) {
+          fail(new SshError('SFTP_TOO_LARGE', '文件在读取过程中变大，已中止', { path: target, limit: maxBytes }));
+          return;
+        }
+        chunks.push(chunk);
+      });
+      stream.on('end', () => {
+        if (done) return;
+        done = true;
+        resolve(Buffer.concat(chunks));
+      });
+      stream.on('error', (e) => fail(mapSftpError(e, 'read', target)));
+    });
+  }
+
+  /**
+   * 原子写：先写同目录下的临时文件，再 rename 覆盖目标。
+   *
+   * 直接以 `w` 打开目标会先截断——写到一半断线，原文件就变成 0 字节。
+   * rename 在 POSIX 上是原子的，读者要么看到旧内容，要么看到新内容。
+   * 少数服务器（非 POSIX 后端）拒绝覆盖，这时退回"先删再改名"，
+   * 代价是失去原子性，但至少用户点保存能成功。
+   */
+  async writeBufferAtomic(p, buf, { mode = 0o644 } = {}) {
+    const target = await this._resolvePath(p);
+    if (target === '/' || target === '.') throw invalid('需要一个具体文件路径');
+    const dir = target.slice(0, target.lastIndexOf('/')) || '/';
+    const base = target.slice(target.lastIndexOf('/') + 1);
+    // 临时文件藏在同目录（跨目录 rename 可能失败），以点开头，失败时一眼能看出是我们的
+    const tmp = joinRemote(dir, `.${base}.sshapp-${randomBytes(4).toString('hex')}.tmp`);
+
+    const sink = await this.openWrite(tmp, { mode, overwrite: false });
+    try {
+      await new Promise((resolve, reject) => {
+        sink.once('error', reject);
+        sink.end(buf, resolve);
+      });
+    } catch (e) {
+      try {
+        await this._call('unlink', tmp);
+      } catch {
+        /* 清理失败就留着，日志里能查到 */
+      }
+      throw mapSftpError(e, 'write', tmp);
+    }
+
+    // 新建文件的权限会被 umask 削掉，显式补回来（密钥文件 600 是硬要求）
+    try {
+      await this._call('setstat', tmp, { mode });
+    } catch {
+      /* 有些服务器只允许在打开时设权限，失败不致命 */
+    }
+
+    try {
+      await this._call('rename', tmp, target);
+    } catch (e) {
+      if (e.code !== 'SFTP_FAILED' && e.code !== 'SFTP_UNSUPPORTED') {
+        try {
+          await this._call('unlink', tmp);
+        } catch {
+          /* ignore */
+        }
+        throw e;
+      }
+      try {
+        await this._call('unlink', target);
+        await this._call('rename', tmp, target);
+      } catch (e2) {
+        try {
+          await this._call('unlink', tmp);
+        } catch {
+          /* ignore */
+        }
+        throw e2;
+      }
+    }
+    return { path: target, size: buf.length, mode: mode.toString(8).padStart(3, '0') };
   }
 
   /**

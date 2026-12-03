@@ -24,6 +24,7 @@ import { collect as collectMonitor } from './lib/monitor.js';
 import { reapSessions } from './lib/reaper.js';
 import { describeSessions } from './lib/sessionview.js';
 import { SftpService } from './lib/sftp.js';
+import { MAX_EDIT_BYTES, readTextFile, writeTextFile } from './lib/editor.js';
 
 const PROTO = 'sshapp.v1';
 const log = (...a) => console.log(new Date().toISOString(), ...a);
@@ -199,6 +200,13 @@ async function assertEgressAllowed(target) {
 /* ───────────────────────── HTTP ───────────────────────── */
 
 const app = express();
+// 编辑器保存走的是 JSON 里的整段文本（上限 2 MiB），比全局 256kb 宽。
+// 必须挂在全局 parser 之前：express.json 解析过一次后会打 _body 标记，
+// 后面的 parser 直接跳过——挂在路由上等于没生效，用户只会收到 413。
+app.use(
+  ['/api/sftp/write-text', '/app/sshapp/api/sftp/write-text'],
+  express.json({ limit: Math.ceil((MAX_EDIT_BYTES * 2.2) / 1024) + 'kb' })
+);
 app.use(express.json({ limit: '256kb' }));
 
 /**
@@ -401,7 +409,10 @@ const SFTP_HTTP = {
   SFTP_NOT_FOUND: 404,
   SESSION_NOT_FOUND: 404,
   SFTP_PERMISSION_DENIED: 403,
+  SFTP_BINARY: 415,
+  SFTP_BAD_ENCODING: 400,
   SFTP_EXISTS: 409,
+  SFTP_CONFLICT: 409,
   SFTP_NOT_EMPTY: 409,
   SFTP_TOO_MANY: 413,
   SFTP_TOO_LARGE: 413,
@@ -543,6 +554,45 @@ app.post(['/api/sftp/chmod', '/app/sshapp/api/sftp/chmod'], ah(async (req, res) 
   res.json(r);
 }));
 
+/* ── 文本编辑（M4-05）：双击文件直接改 ──
+ *
+ * 读：返回解码后的文本 + 编码/换行/BOM + 内容哈希。前端拿 hash 当"版本号"。
+ * 写：必须带 baseHash。服务端重读当前内容比对，不一致回 409 SFTP_CONFLICT，
+ *     由用户决定重载还是强制覆盖——绝不做静默覆盖。
+ * 两个接口都受 EDITOR_MAX_BYTES（默认 2 MiB）约束：编辑器和下载是两回事，
+ * 把 200MB 日志塞进 textarea 只会把标签页卡死。
+ */
+
+app.get(['/api/sftp/read-text', '/app/sshapp/api/sftp/read-text'], ah(async (req, res) => {
+  const { svc } = await sftpOf(ctxFor(req.uid), req.query.sessionId);
+  res.json(await readTextFile(svc, req.query.path, { maxBytes: MAX_EDIT_BYTES }));
+}));
+
+app.post(['/api/sftp/write-text', '/app/sshapp/api/sftp/write-text'], ah(async (req, res) => {
+  const ctx = ctxFor(req.uid);
+  const b = req.body || {};
+  const { svc } = await sftpOf(ctx, b.sessionId);
+  const r = await writeTextFile(svc, b.path, {
+    text: b.text,
+    encoding: b.encoding,
+    bom: b.bom === true,
+    eol: b.eol,
+    baseHash: b.baseHash,
+    force: b.force === true,
+    maxBytes: MAX_EDIT_BYTES,
+  });
+  await audit(ctx, {
+    event: 'sftp_edit_save',
+    sessionId: b.sessionId,
+    path: r.path,
+    size: r.size,
+    mode: r.mode,
+    encoding: r.encoding,
+    forced: b.force === true,
+  });
+  res.json(r);
+}));
+
 /* ── 下载：远端 → NAS → 浏览器，全程流式，不在 NAS 落盘 ── */
 
 app.get(['/api/sftp/download', '/app/sshapp/api/sftp/download'], ah(async (req, res) => {
@@ -665,6 +715,26 @@ app.post(['/api/sftp/upload', '/app/sshapp/api/sftp/upload'], ah(async (req, res
 for (const prefix of ['/', '/app/sshapp/']) {
   app.use(prefix, express.static(WEB_ROOT, { index: 'index.html', fallthrough: true }));
 }
+
+// body 解析失败（典型：保存的文本超过上限）也要回 JSON——浏览器拿到的是
+// 一坨 HTML 时，前端只能显示 "HTTP 413"，用户不知道该怎么办。
+app.use((err, req, res, next) => {
+  if (res.headersSent) return next(err);
+  if (err?.type === 'entity.too.large') {
+    res.status(413).json({
+      code: 'SFTP_TOO_LARGE',
+      message: `提交的文本超过编辑器上限（${fmtBytes(MAX_EDIT_BYTES)}）`,
+      limit: MAX_EDIT_BYTES,
+    });
+    return;
+  }
+  if (err instanceof SyntaxError) {
+    res.status(400).json({ code: 'BAD_REQUEST', message: '请求体不是合法 JSON' });
+    return;
+  }
+  log('unhandled http error:', err?.message);
+  res.status(500).json({ code: 'INTERNAL', message: '服务内部错误' });
+});
 
 /* ───────────────────────── WebSocket ───────────────────────── */
 

@@ -13,6 +13,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import ssh2 from 'ssh2';
+import iconv from 'iconv-lite';
 import { WebSocket } from 'ws';
 
 import { HOME, makeFs, startFakeSsh, startFakeSshNoSftp } from './fake-sftp.mjs';
@@ -124,6 +125,8 @@ function startApp() {
       // 故意设小，让「超限拒绝」这条分支真的跑到
       SFTP_MAX_UPLOAD_BYTES: '4096',
       SFTP_MAX_DOWNLOAD_BYTES: '4096',
+      // 编辑器上限也设小，免得测试为了造 2MB 文件跑一遍大内存拷贝
+      EDITOR_MAX_BYTES: '65536',
     },
     stdio: ['ignore', 'pipe', 'pipe'],
   });
@@ -375,6 +378,131 @@ async function main() {
   {
     const r = await api('POST', '/api/sftp/remove', { sessionId, path: '/' });
     check('拒绝删除根目录', r.status === 400 && r.json?.code === 'SFTP_PATH_INVALID', r.text.slice(0, 80));
+  }
+
+  /* ── 文本编辑（M4-05）：读 / 写 / 冲突 / 编码 / 原子写 ── */
+  {
+    fsdb.write('/tmp/edit.md', '# 标题\nline2\n', 0o100640);
+    const r = await api('GET', `/api/sftp/read-text${q('&path=%2Ftmp%2Fedit.md')}`);
+    check('读取文本：内容、编码、换行、哈希都对', r.status === 200
+      && r.json?.text === '# 标题\nline2\n'
+      && r.json?.encoding === 'utf8'
+      && r.json?.eol === 'lf'
+      && /^[0-9a-f]{64}$/.test(r.json?.hash || ''), JSON.stringify(r.json)?.slice(0, 160));
+    check('行数统计（末尾换行算一个空行，和编辑器行号一致）', r.json?.lines === 3, String(r.json?.lines));
+    check('权限原样带回（保存时要用）', r.json?.mode === '640', r.json?.mode);
+    const base = r.json?.hash;
+
+    const w = await api('POST', '/api/sftp/write-text', {
+      sessionId, path: '/tmp/edit.md', text: '# 标题\nline2 改\nline3\n', encoding: 'utf8', eol: 'lf', baseHash: base,
+    });
+    check('保存成功并回报新 hash', w.status === 200 && w.json?.hash && w.json.hash !== base, w.text.slice(0, 120));
+
+    const back = await api('GET', `/api/sftp/read-text${q('&path=%2Ftmp%2Fedit.md')}`);
+    check('保存后读回内容一致', back.json?.text === '# 标题\nline2 改\nline3\n', JSON.stringify(back.json?.text));
+    check('保存不改变文件权限（640 还是 640）', back.json?.mode === '640', back.json?.mode);
+
+    const dir = await api('GET', `/api/sftp/list${q('path=%2Ftmp')}`);
+    check('原子写不留临时文件', !(dir.json?.entries || []).some((e) => /\.sshapp-.*\.tmp$/.test(e.name)),
+      (dir.json?.entries || []).map((e) => e.name).join(','));
+
+    const stale = await api('POST', '/api/sftp/write-text', {
+      sessionId, path: '/tmp/edit.md', text: '偷偷覆盖\n', encoding: 'utf8', baseHash: base,
+    });
+    check('用过期的 hash 保存 → 409 SFTP_CONFLICT', stale.status === 409 && stale.json?.code === 'SFTP_CONFLICT', stale.text.slice(0, 140));
+    const untouched = await api('GET', `/api/sftp/read-text${q('&path=%2Ftmp%2Fedit.md')}`);
+    check('冲突时远端一个字节没动', untouched.json?.text === '# 标题\nline2 改\nline3\n');
+
+    const noHash = await api('POST', '/api/sftp/write-text', {
+      sessionId, path: '/tmp/edit.md', text: '无版本号\n', encoding: 'utf8',
+    });
+    check('不带 baseHash 又不 force → 400（不做无条件覆盖）', noHash.status === 400, noHash.text.slice(0, 120));
+
+    const forced = await api('POST', '/api/sftp/write-text', {
+      sessionId, path: '/tmp/edit.md', text: '强制覆盖\n', encoding: 'utf8', baseHash: base, force: true,
+    });
+    check('显式 force 才允许覆盖', forced.status === 200, forced.text.slice(0, 120));
+  }
+  {
+    // 通过符号链接保存：写入的是目标文件，链接本身必须保持是链接，
+    // 否则 /etc/nginx/sites-enabled/* 这种"配置即链接"的目录会被一次保存毁掉
+    fsdb.write('/tmp/link-target.txt', 'link content\n');
+    fsdb.put('/tmp/link-file.txt', {
+      type: 'link', mode: 0o120777, uid: 0, gid: 0, mtime: Math.floor(Date.now() / 1000),
+      target: '/tmp/link-target.txt',
+    });
+    const r = await api('GET', `/api/sftp/read-text${q('&path=%2Ftmp%2Flink-file.txt')}`);
+    check('通过符号链接读到目标内容', r.json?.text === 'link content\n', JSON.stringify(r.json?.text));
+
+    const w = await api('POST', '/api/sftp/write-text', {
+      sessionId, path: '/tmp/link-file.txt', text: 'via link\n', encoding: 'utf8', baseHash: r.json.hash,
+    });
+    check('经链接保存成功', w.status === 200, w.text.slice(0, 100));
+    const linkNode = fsdb.root.children.get('tmp').children.get('link-file.txt');
+    check('保存后链接仍是链接', linkNode?.type === 'link', linkNode?.type);
+    check('目标文件内容已更新', fsdb.root.children.get('tmp').children.get('link-target.txt').content.toString('utf8') === 'via link\n');
+  }
+  {
+    fsdb.write('/tmp/bin.dat', Buffer.from([0x7f, 0x45, 0x4c, 0x46, 0x02, 0x01, 0x00, 0x00, 0x41]));
+    const r = await api('GET', `/api/sftp/read-text${q('&path=%2Ftmp%2Fbin.dat')}`);
+    check('二进制文件 → 415 SFTP_BINARY（并提示下载）', r.status === 415 && r.json?.code === 'SFTP_BINARY', r.text.slice(0, 140));
+
+    fsdb.write('/tmp/big.txt', 'x'.repeat(70000));
+    const big = await api('GET', `/api/sftp/read-text${q('&path=%2Ftmp%2Fbig.txt')}`);
+    check('超过编辑器上限 → 413 且带上大小', big.status === 413 && big.json?.code === 'SFTP_TOO_LARGE' && big.json?.size === 70000,
+      big.text.slice(0, 160));
+
+    const ghost = await api('GET', `/api/sftp/read-text${q('&path=%2Ftmp%2Fnope.txt')}`);
+    check('文件不存在 → 404', ghost.status === 404 && ghost.json?.code === 'SFTP_NOT_FOUND', ghost.text.slice(0, 100));
+
+    const asDir = await api('GET', `/api/sftp/read-text${q('&path=%2Ftmp')}`);
+    check('目录不能当文本打开 → 400 SFTP_IS_DIR', asDir.status === 400 && asDir.json?.code === 'SFTP_IS_DIR', asDir.text.slice(0, 120));
+
+    const evil = await api('GET', `/api/sftp/read-text${q('&path=..%2F..%2Fetc%2Fpasswd')}`);
+    check('编辑器也走同一套路径校验', evil.status === 400 && evil.json?.code === 'SFTP_PATH_INVALID', evil.text.slice(0, 100));
+  }
+  {
+    // GB18030：远端文件不是 UTF-8 时，必须按原编码读回、按原编码写回
+    const gbk = iconv.encode('中文内容\n第二行\n', 'gb18030');
+    fsdb.write('/tmp/gbk.txt', gbk);
+    const r = await api('GET', `/api/sftp/read-text${q('&path=%2Ftmp%2Fgbk.txt')}`);
+    check('非 UTF-8 文件识别为 GB18030', r.json?.encoding === 'gb18030' && r.json?.text === '中文内容\n第二行\n', JSON.stringify(r.json)?.slice(0, 120));
+
+    const save = await api('POST', '/api/sftp/write-text', {
+      sessionId, path: '/tmp/gbk.txt', text: r.json.text, encoding: 'gb18030', baseHash: r.json.hash,
+    });
+    check('原样保存成功', save.status === 200, save.text.slice(0, 100));
+    const node = fsdb.root.children.get('tmp').children.get('gbk.txt');
+    check('写回仍是 GB18030 字节（中文没变问号）', node.content.equals(gbk), `${node.content.length}B`);
+  }
+  {
+    // CRLF：编辑器内部统一 LF，保存时还原，避免整文件 diff
+    fsdb.write('/tmp/crlf.txt', Buffer.from('a\r\nb\r\n', 'utf8'));
+    const r = await api('GET', `/api/sftp/read-text${q('&path=%2Ftmp%2Fcrlf.txt')}`);
+    check('CRLF 文件被识别并归一化成 LF', r.json?.eol === 'crlf' && r.json?.text === 'a\nb\n', JSON.stringify(r.json?.text));
+    await api('POST', '/api/sftp/write-text', {
+      sessionId, path: '/tmp/crlf.txt', text: 'a\nb\nc\n', encoding: 'utf8', eol: 'crlf', baseHash: r.json.hash,
+    });
+    const node = fsdb.root.children.get('tmp').children.get('crlf.txt');
+    check('保存后仍用 CRLF', node.content.toString('utf8') === 'a\r\nb\r\nc\r\n', JSON.stringify(node.content.toString('utf8')));
+  }
+  {
+    // UTF-8 BOM：读的时候剥掉（否则第一行会多一个不可见字符），写回补上
+    const withBom = Buffer.concat([Buffer.from([0xef, 0xbb, 0xbf]), Buffer.from('hi\n', 'utf8')]);
+    fsdb.write('/tmp/bom.txt', withBom);
+    const r = await api('GET', `/api/sftp/read-text${q('&path=%2Ftmp%2Fbom.txt')}`);
+    check('BOM 被剥掉且标记出来', r.json?.bom === true && r.json?.text === 'hi\n', JSON.stringify(r.json?.text));
+    await api('POST', '/api/sftp/write-text', {
+      sessionId, path: '/tmp/bom.txt', text: 'hi2\n', encoding: 'utf8', bom: true, eol: 'lf', baseHash: r.json.hash,
+    });
+    const node = fsdb.root.children.get('tmp').children.get('bom.txt');
+    check('保存后 BOM 还在', node.content[0] === 0xef && node.content[1] === 0xbb && node.content[2] === 0xbf,
+      node.content.subarray(0, 3).toString('hex'));
+  }
+  {
+    const auditPath = path.join(DATA_DIR, 'users', 'poc', 'audit.log');
+    const log = fs.existsSync(auditPath) ? fs.readFileSync(auditPath, 'utf8') : '';
+    check('保存动作写入审计', /sftp_edit_save/.test(log), `${log.split('\n').filter(Boolean).length} 行`);
   }
 
   /* ── 会话/错误边界 ── */

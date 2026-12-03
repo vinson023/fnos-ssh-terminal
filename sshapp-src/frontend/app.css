@@ -485,6 +485,69 @@ button.ghost:hover { background: var(--surface-2); }
 }
 .modal-actions { display: flex; justify-content: flex-end; gap: 8px; }
 
+/* ── 远程文本编辑器（M4-05） ───────────────── */
+.modal-card.ed-card {
+  width: min(1120px, calc(100vw - 40px));
+  height: min(88vh, 940px);
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+.ed-head {
+  flex: none; display: flex; align-items: center; gap: 10px;
+  padding: 10px 14px; border-bottom: 1px solid var(--border);
+}
+.ed-head h2 {
+  margin: 0; font-size: 14px; font-weight: 600;
+  max-width: 36vw; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.ed-path {
+  font-size: 11px; color: var(--text-dim);
+  max-width: 32vw; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.ed-conflict {
+  flex: none; display: flex; align-items: center; gap: 8px;
+  padding: 7px 14px; font-size: 12px; color: #92400e;
+  background: #fffbeb; border-bottom: 1px solid #fde68a;
+}
+.ed-body { flex: 1; display: flex; min-height: 0; background: var(--surface); }
+.ed-gutter {
+  flex: none; overflow: hidden;
+  width: calc(var(--digits, 1) * 8px + 24px);
+  padding: 10px 0;
+  background: var(--surface-2);
+  border-right: 1px solid var(--border);
+  user-select: none;
+}
+.ed-gutter pre {
+  margin: 0; padding: 0 10px 0 8px;
+  font: 12.5px/20px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  text-align: right; color: #9aa3af;
+  will-change: transform;
+}
+#ed-text {
+  flex: 1; min-width: 0;
+  border: 0; outline: none; resize: none;
+  padding: 10px 12px;
+  font: 12.5px/20px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  color: var(--text); background: var(--surface);
+  tab-size: 2; white-space: pre; overflow: auto;
+}
+.ed-foot {
+  flex: none; display: flex; align-items: center; gap: 12px;
+  padding: 6px 14px;
+  border-top: 1px solid var(--border);
+  background: var(--surface-2);
+}
+.ed-msg {
+  font-size: 11px; color: var(--text-dim);
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.ed-msg.is-ok { color: var(--ok); }
+.ed-msg.is-warn { color: var(--warn); }
+.ed-msg.is-err { color: var(--danger); }
+
 /* ── 响应式：768–1280 监控折叠为顶部状态带 ── */
 @media (max-width: 1279px) {
   .app {
@@ -539,4 +602,7 @@ button.ghost:hover { background: var(--surface-2); }
   .row-label { width: 64px; font-size: 11px; }
   .check-row, .hint, .hint.indented { margin-left: 74px; }
   .w-mid { width: 100%; flex: 1 !important; }
+  /* 窄屏：编辑器占满，路径不再挤占标题 */
+  .modal-card.ed-card { width: calc(100vw - 12px); height: calc(100vh - 12px); }
+  .ed-path { display: none; }
 }
