@@ -6,20 +6,37 @@
   python tools/nas.py put <local> <remote>
   python tools/nas.py get <remote> <local>
 """
+import os
 import sys
+
 import paramiko
 
-HOST = "192.168.1.100"
-PORT = 22
-USER = "root"
-PASS = "REDACTED"
+# 凭据一律从环境变量取。此前把口令写死在源码里，等于让每个拿到仓库的人
+# 都能登录内网测试机；这个文件还进过 git 历史，口令应当视为已泄露。
+HOST = os.environ.get("NAS_HOST", "192.168.1.100")
+PORT = int(os.environ.get("NAS_PORT", "22"))
+USER = os.environ.get("NAS_USER", "root")
+PASS = os.environ.get("NAS_PASSWORD") or os.environ.get("NAS_PASS") or ""
+KEY = os.environ.get("NAS_KEY", "")
+
+if not PASS and not KEY:
+    sys.stderr.write("缺少凭据：请设置 NAS_PASSWORD（或 NAS_KEY 指向私钥路径）；也可用 NAS_HOST/NAS_USER 覆盖目标。\n")
+    sys.exit(2)
 
 
 def client():
     c = paramiko.SSHClient()
     c.set_missing_host_key_policy(paramiko.AutoAddPolicy())
-    c.connect(HOST, port=PORT, username=USER, password=PASS, timeout=15,
-              allow_agent=False, look_for_keys=False)
+    c.connect(
+        HOST,
+        port=PORT,
+        username=USER,
+        password=PASS or None,
+        key_filename=KEY or None,
+        timeout=15,
+        allow_agent=False,
+        look_for_keys=False,
+    )
     return c
 
 

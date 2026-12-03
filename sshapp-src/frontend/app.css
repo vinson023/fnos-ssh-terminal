@@ -335,6 +335,7 @@ button.ghost:hover { background: var(--surface-2); }
 .panel-tabs {
   display: flex; gap: 2px; padding: 6px 8px 0;
   border-bottom: 1px solid var(--border);
+  align-items: center;
 }
 .tab {
   border: 0; background: transparent; padding: 5px 10px; font-size: 12px;
@@ -344,6 +345,121 @@ button.ghost:hover { background: var(--surface-2); }
 .tab:disabled { opacity: .45; cursor: default; }
 .panel-body { flex: 1; padding: 12px; overflow: auto; }
 .placeholder { color: var(--text-dim); font-size: 12px; margin: 0; }
+
+/* ── 文件面板（SFTP 双栏） ─────────────────── */
+/* 展开后把面板拉到近半屏：220px 只够看三行，翻目录几乎没法用 */
+.app.files-open { grid-template-rows: auto 1fr min(48vh, 460px); }
+
+.files-sel {
+  max-width: 46vw; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  font-size: 11px; color: var(--text-dim);
+}
+
+.files { flex: 1; min-height: 0; display: flex; flex-direction: column; outline: none; }
+
+.files-bar {
+  display: flex; align-items: center; gap: 6px;
+  padding: 5px 8px; border-bottom: 1px solid var(--border);
+  flex: none;
+}
+.files-bar button.sm, .files-bar label.sm {
+  padding: 3px 8px; font-size: 11px; border-radius: 5px;
+}
+.upload-label {
+  cursor: pointer; user-select: none;
+  /* label 不是 button，button.ghost 的选择器管不到它，得单独补边框 */
+  border: 1px solid var(--border); color: var(--text); background: transparent;
+}
+.files-bar button.ghost:disabled { opacity: .45; cursor: default; }
+.files-bar button.ghost:not(:disabled):hover { background: var(--surface-2); }
+.upload-label:hover { background: var(--surface-2); }
+.upload-label.is-busy { opacity: .5; pointer-events: none; }
+
+.crumbs {
+  display: flex; align-items: center; gap: 1px;
+  min-width: 0; overflow-x: auto; scrollbar-width: none;
+}
+.crumbs::-webkit-scrollbar { display: none; }
+.crumb {
+  border: 0; background: transparent; color: var(--text-dim);
+  font-size: 12px; padding: 2px 4px; border-radius: 4px;
+  cursor: pointer; white-space: nowrap; font-family: inherit;
+}
+.crumb:hover { background: var(--surface-2); color: var(--text); }
+.crumb.is-current { color: var(--text); font-weight: 600; }
+.crumb-sep { color: #b9bfc9; font-size: 12px; flex: none; }
+
+.files-body { flex: 1; min-height: 0; display: flex; }
+
+.tree {
+  width: 200px; flex: none; overflow: auto;
+  border-right: 1px solid var(--border);
+  padding: 3px 0; font-size: 12px;
+}
+.trow {
+  display: flex; align-items: center; gap: 3px;
+  padding: 3px 6px; cursor: pointer; white-space: nowrap;
+}
+.trow:hover { background: var(--surface-2); }
+.trow.is-active { background: #e8f0fe; color: #1a4bb5; }
+.tcaret { width: 10px; flex: none; color: var(--text-dim); font-size: 10px; }
+.tname { overflow: hidden; text-overflow: ellipsis; }
+
+.table-wrap { flex: 1; min-width: 0; overflow: auto; position: relative; }
+.table-wrap.is-drop { background: #f5f8ff; box-shadow: inset 0 0 0 2px var(--accent); }
+
+.ftable { width: 100%; border-collapse: collapse; font-size: 12px; table-layout: fixed; }
+.ftable th {
+  position: sticky; top: 0; z-index: 1;
+  background: var(--surface); text-align: left; font-weight: 500;
+  color: var(--text-dim); padding: 5px 8px;
+  border-bottom: 1px solid var(--border);
+  cursor: pointer; white-space: nowrap;
+}
+.ftable th.is-sort { color: var(--text); }
+.ftable th.is-sort[data-dir="asc"]::after { content: " ↑"; }
+.ftable th.is-sort[data-dir="desc"]::after { content: " ↓"; }
+.ftable th.num, .ftable td.num { text-align: right; width: 80px; }
+.ftable th:nth-child(3), .ftable td:nth-child(3) { width: 124px; }
+.ftable th:nth-child(4), .ftable td:nth-child(4) { width: 92px; }
+.ftable th:nth-child(5), .ftable td:nth-child(5) { width: 56px; }
+.ftable td {
+  padding: 4px 8px; border-bottom: 1px solid #f1f3f6;
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+}
+.frow:hover { background: var(--surface-2); }
+.frow.is-sel { background: #e8f0fe; }
+
+.fname { display: flex; align-items: center; gap: 6px; }
+.fi { width: 11px; height: 11px; flex: none; border-radius: 2px; }
+.fi-dir { background: #f0c14b; }
+.fi-file { background: #c9d2de; }
+.fi-symlink { background: #9db8d9; transform: skewX(-10deg); }
+.fi-other { background: #d9c2e0; }
+.fi.is-broken { background: transparent; border: 1px dashed var(--danger); }
+.flabel { overflow: hidden; text-overflow: ellipsis; }
+.flink { color: var(--text-dim); font-size: 11px; overflow: hidden; text-overflow: ellipsis; }
+.dim { color: var(--text-dim); }
+.f-empty { padding: 18px 12px; }
+
+.transfers {
+  flex: none; max-height: 92px; overflow: auto;
+  border-top: 1px solid var(--border); padding: 4px 8px;
+}
+.xfer { display: flex; align-items: center; gap: 8px; font-size: 11px; padding: 2px 0; }
+.xfer-name { width: 190px; flex: none; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.xfer-bar { flex: 1; height: 4px; background: #e6e9ee; border-radius: 2px; overflow: hidden; }
+.xfer-bar > i { display: block; height: 100%; width: 0; background: var(--accent); transition: width .2s; }
+.xfer-meta { width: 220px; flex: none; text-align: right; color: var(--text-dim); }
+.xfer-cancel { border: 0; background: transparent; color: var(--text-dim); cursor: pointer; font-size: 11px; padding: 0 2px; }
+.xfer-cancel:hover { color: var(--danger); }
+.xfer.is-fail .xfer-bar > i { background: var(--danger); }
+
+.files-foot {
+  flex: none; padding: 3px 10px; border-top: 1px solid var(--border);
+  color: var(--text-dim); font-size: 11px;
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
 
 /* ── 弹层 ─────────────────────────────────── */
 .modal {

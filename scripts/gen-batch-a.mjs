@@ -17,7 +17,7 @@ const cmds = [
   ['eval', "JSON.stringify([...document.querySelectorAll('.xterm-rows > div')].map(d=>d.textContent).filter(t=>t.trim()).slice(-3))"],
 
   // 建一台走跳板机的主机：目标 127.0.0.1:22，经 state.hosts[0] 转发
-  ['eval', "fetch('/app/sshapp/api/hosts',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({name:'跳板测试',host:'127.0.0.1',port:22,username:'root',auth:'password',password:'REDACTED',proxy:{kind:'jump',jumpHostId:state.hosts[0].id}})}).then(r=>r.json()).then(j=>JSON.stringify({id:j.host&&j.host.id,proxy:j.host&&j.host.proxy,err:j.message}))"],
+  ['eval', "fetch('/app/sshapp/api/hosts',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({name:'跳板测试',host:'127.0.0.1',port:22,username:'root',auth:'password',password:'REPLACE_WITH_PASSWORD',proxy:{kind:'jump',jumpHostId:state.hosts[0].id}})}).then(r=>r.json()).then(j=>JSON.stringify({id:j.host&&j.host.id,proxy:j.host&&j.host.proxy,err:j.message}))"],
   ['wait', '800'],
   ['eval', 'location.reload()'],
   ['wait', '3500'],

@@ -22,6 +22,14 @@ const MAX_LIMIT = 1000;
 
 const TIMEOUT_MS = Number(process.env.SFTP_TIMEOUT_MS) > 0 ? Number(process.env.SFTP_TIMEOUT_MS) : 15000;
 
+// 下载读块大小。ssh2 的 ReadStream 是**串行**读的：每块都要等一个 SFTP 往返，
+// 所以吞吐 ≈ 块大小 / RTT。真机实测（NAS 本机到自身 sshd，4MB 文件）：
+//   64KB → 1.37MB/s   256KB → 2.64MB/s   1MB → 4.09MB/s
+// 取 512KB 折中：比默认快约 2.6 倍，而每个进行中的下载只多占 512KB 内存。
+const READ_CHUNK = (Number(process.env.SFTP_READ_CHUNK_KB) > 0
+  ? Number(process.env.SFTP_READ_CHUNK_KB)
+  : 512) * 1024;
+
 /* ───────────────────────── 错误 ───────────────────────── */
 
 const STATUS_MAP = {
@@ -532,6 +540,59 @@ export class SftpService {
     const bits = parseMode(mode);
     await this._call('setstat', target, { mode: bits });
     return { ok: true, path: target, mode: bits.toString(8).padStart(3, '0') };
+  }
+
+  /**
+   * 打开远端读流（下载）。走的是同一条 SFTP 通道，不额外建连。
+   *
+   * 这里必须等 `ready` 才返回：OPEN 的失败（不存在、权限不足）是异步的，
+   * 如果直接返回流，HTTP 头已经发出去了，用户只能拿到一个被截断的 200。
+   */
+  async openRead(p) {
+    const target = await this._resolvePath(p);
+    const stream = this.sftp.createReadStream(target, { autoClose: true, highWaterMark: READ_CHUNK });
+    return this._untilReady(stream, 'open', target);
+  }
+
+  /**
+   * 打开远端写流（上传）。`overwrite=false` 时由调用方先判存在性——
+   * 这里用 `wx`（独占创建）让远端再兜一层，避免"检查完到写入之间"被别人抢先建了同名文件。
+   */
+  async openWrite(p, { mode = 0o644, overwrite = true } = {}) {
+    const target = normalizeRemotePath(p);
+    if (target === '.' || target === '/') throw invalid('需要一个具体文件路径');
+    const stream = this.sftp.createWriteStream(target, {
+      flags: overwrite ? 'w' : 'wx',
+      mode,
+      autoClose: true,
+    });
+    return this._untilReady(stream, 'write', target);
+  }
+
+  /** 等流真正打开；超时说明通道卡死，销毁流并让调用方拿到明确错误。 */
+  _untilReady(stream, op, target) {
+    return new Promise((resolve, reject) => {
+      let done = false;
+      const finish = (err) => {
+        if (done) return;
+        done = true;
+        clearTimeout(timer);
+        if (err) {
+          try {
+            stream.destroy();
+          } catch {
+            /* ignore */
+          }
+          reject(mapSftpError(err, op, target));
+        } else {
+          resolve(stream);
+        }
+      };
+      const timer = setTimeout(() => finish(new SshError('SFTP_TIMEOUT', `打开远端文件超时：${target}`, { op, path: target })), this.timeoutMs);
+      timer.unref?.();
+      stream.once('ready', () => finish(null));
+      stream.once('error', finish);
+    });
   }
 
   close() {

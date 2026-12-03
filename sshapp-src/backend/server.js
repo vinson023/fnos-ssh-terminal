@@ -3,6 +3,8 @@
 import http from 'node:http';
 import path from 'node:path';
 import fsp from 'node:fs/promises';
+import { Transform } from 'node:stream';
+import { pipeline } from 'node:stream/promises';
 import { randomBytes } from 'node:crypto';
 import dns from 'node:dns/promises';
 import express from 'express';
@@ -395,6 +397,7 @@ const SFTP_HTTP = {
   BAD_REQUEST: 400,
   SFTP_PATH_INVALID: 400,
   SFTP_BAD_CURSOR: 400,
+  SFTP_IS_DIR: 400,
   SFTP_NOT_FOUND: 404,
   SESSION_NOT_FOUND: 404,
   SFTP_PERMISSION_DENIED: 403,
@@ -421,6 +424,47 @@ function sendSftpError(res, e) {
 // Express 4 不捕获 async handler 的拒绝；不包一层，一次远端报错就是
 // unhandledRejection（Node 默认直接退出进程）。
 const ah = (fn) => (req, res) => Promise.resolve(fn(req, res)).catch((e) => sendSftpError(res, e));
+
+/* ── 传输限额 ─────────────────────────────────────────────
+ * 默认 2 GiB。不设限的话，一次误传就能把 NAS 的 SSH 通道和内存占满，
+ * 而且用户要等很久才知道失败。超限在**读第一个字节之前**就拒绝。
+ */
+function envBytes(name, fallback) {
+  const raw = Number(process.env[name]);
+  return Number.isFinite(raw) && raw > 0 ? raw : fallback;
+}
+const MAX_UPLOAD_BYTES = envBytes('SFTP_MAX_UPLOAD_BYTES', 2 * 1024 ** 3);
+const MAX_DOWNLOAD_BYTES = envBytes('SFTP_MAX_DOWNLOAD_BYTES', 2 * 1024 ** 3);
+
+function fmtBytes(n) {
+  const v = Number(n) || 0;
+  if (v < 1024) return `${v} B`;
+  if (v < 1024 ** 2) return `${(v / 1024).toFixed(1)} KB`;
+  if (v < 1024 ** 3) return `${(v / 1024 ** 2).toFixed(1)} MB`;
+  return `${(v / 1024 ** 3).toFixed(2)} GB`;
+}
+
+/**
+ * Content-Disposition：ASCII 兜底 + RFC 5987 的 UTF-8 版本。
+ * 只给 filename* 的话，老浏览器会拿整个字符串当文件名；
+ * 只给 filename 的话，中文名会变成一串问号。两个都给。
+ */
+function contentDisposition(name, inline = false) {
+  const ascii = String(name).replace(/[^\x20-\x7e]/g, '_').replace(/["\\]/g, '_') || 'download';
+  const encoded = encodeURIComponent(name).replace(/['()*]/g, (c) => `%${c.charCodeAt(0).toString(16).toUpperCase()}`);
+  return `${inline ? 'inline' : 'attachment'}; filename="${ascii}"; filename*=UTF-8''${encoded}`;
+}
+
+/** 上传文件名只能是一段名字：不带路径分隔符、不是 . / ..、不含控制字符。 */
+function safeFileName(raw) {
+  const name = String(raw ?? '');
+  if (!name || name === '.' || name === '..' || name.includes('/') || name.includes('\\')) {
+    throw new SshError('SFTP_PATH_INVALID', '文件名不合法', { name });
+  }
+  if (/[\u0000-\u001f\u007f]/.test(name)) throw new SshError('SFTP_PATH_INVALID', '文件名包含控制字符');
+  if (Buffer.byteLength(name, 'utf8') > 255) throw new SshError('SFTP_PATH_INVALID', '文件名过长（上限 255 字节）');
+  return name;
+}
 
 // 打开 SFTP 通道是异步的，单独包一层；失败时不要把半成品留在会话上
 async function sftpOf(ctx, sessionId) {
@@ -497,6 +541,123 @@ app.post(['/api/sftp/chmod', '/app/sshapp/api/sftp/chmod'], ah(async (req, res) 
   const r = await svc.chmod(b.path, b.mode);
   await audit(ctx, { event: 'sftp_chmod', sessionId: b.sessionId, path: r.path, mode: r.mode });
   res.json(r);
+}));
+
+/* ── 下载：远端 → NAS → 浏览器，全程流式，不在 NAS 落盘 ── */
+
+app.get(['/api/sftp/download', '/app/sshapp/api/sftp/download'], ah(async (req, res) => {
+  const ctx = ctxFor(req.uid);
+  const { svc } = await sftpOf(ctx, req.query.sessionId);
+
+  // 先 stat：目录要提前拒绝（否则 createReadStream 会给出一个莫名其妙的失败），
+  // 大小也要提前判，别让用户等半小时才收到 413。
+  const st = await svc.stat(req.query.path);
+  if (st.type === 'dir') {
+    throw new SshError('SFTP_IS_DIR', '不能直接下载目录：请先打包，或进入目录逐个下载', { path: st.path });
+  }
+  if (st.size > MAX_DOWNLOAD_BYTES) {
+    throw new SshError('SFTP_TOO_LARGE', `文件 ${fmtBytes(st.size)} 超过下载上限 ${fmtBytes(MAX_DOWNLOAD_BYTES)}`, {
+      path: st.path,
+      size: st.size,
+      limit: MAX_DOWNLOAD_BYTES,
+    });
+  }
+
+  const stream = await svc.openRead(st.path);
+  res.setHeader('Content-Type', 'application/octet-stream');
+  res.setHeader('Content-Length', String(st.size));
+  res.setHeader('Content-Disposition', contentDisposition(path.basename(st.path), req.query.inline === '1'));
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  res.setHeader('Cache-Control', 'no-store');
+
+  // 浏览器取消下载（关页面、点取消）时必须把远端流也销毁，
+  // 否则 SFTP 通道会一直挂着读空气，占着这条 SSH 连接。
+  let aborted = false;
+  res.on('close', () => {
+    if (!res.writableFinished) {
+      aborted = true;
+      try {
+        stream.destroy();
+      } catch {
+        /* ignore */
+      }
+    }
+  });
+
+  try {
+    await pipeline(stream, res);
+  } catch (e) {
+    // 头已经发出去了，这里没法再返回 JSON；用户会在浏览器里看到"下载失败"
+    if (!aborted) log(`sftp download failed ${st.path}:`, e?.message);
+    return;
+  }
+  await audit(ctx, { event: 'sftp_download', sessionId: req.query.sessionId, path: st.path, size: st.size });
+}));
+
+/* ── 上传：浏览器 → NAS → 远端，raw body 流式写入，不在 NAS 落盘 ── */
+
+app.post(['/api/sftp/upload', '/app/sshapp/api/sftp/upload'], ah(async (req, res) => {
+  const ctx = ctxFor(req.uid);
+  const { sessionId } = req.query;
+  const { svc } = await sftpOf(ctx, sessionId);
+
+  const dir = await svc.realpath(req.query.path ?? '.');
+  const name = safeFileName(req.query.name);
+  const overwrite = req.query.overwrite === '1' || req.query.overwrite === 'true';
+
+  const declared = Number(req.get('content-length'));
+  if (Number.isFinite(declared) && declared > MAX_UPLOAD_BYTES) {
+    throw new SshError('SFTP_TOO_LARGE', `文件 ${fmtBytes(declared)} 超过上传上限 ${fmtBytes(MAX_UPLOAD_BYTES)}`, {
+      limit: MAX_UPLOAD_BYTES,
+    });
+  }
+
+  const dirStat = await svc.stat(dir);
+  if (dirStat.type !== 'dir') throw new SshError('SFTP_PATH_INVALID', '目标不是目录', { path: dir });
+
+  const remote = dir === '/' ? `/${name}` : `${dir}/${name}`;
+  let existing = null;
+  try {
+    existing = await svc.lstat(remote);
+  } catch (e) {
+    if (e.code !== 'SFTP_NOT_FOUND') throw e;
+  }
+  if (existing) {
+    if (existing.type === 'dir') throw new SshError('SFTP_EXISTS', '同名目录已存在，不能用文件覆盖', { path: remote });
+    if (!overwrite) throw new SshError('SFTP_EXISTS', '同名文件已存在，如需覆盖请显式确认', { path: remote });
+  }
+
+  const sink = await svc.openWrite(remote, { overwrite });
+
+  // 兜底计数：Content-Length 可以撒谎或不给（chunked），所以边写边数
+  let written = 0;
+  const counter = new Transform({
+    transform(chunk, _enc, cb) {
+      written += chunk.length;
+      if (written > MAX_UPLOAD_BYTES) {
+        cb(new SshError('SFTP_TOO_LARGE', `上传超过上限 ${fmtBytes(MAX_UPLOAD_BYTES)}，已中止`, { limit: MAX_UPLOAD_BYTES }));
+        return;
+      }
+      cb(null, chunk);
+    },
+  });
+
+  try {
+    await pipeline(req, counter, sink);
+  } catch (e) {
+    // 半截文件留在远端比没有更糟：下次 ls 看到它，用户会以为传成功了。
+    // 覆盖上传时原文件其实已被截断，删掉不会更糟，所以一并清掉。
+    try {
+      await svc.remove(remote);
+    } catch {
+      /* 清理失败就留着，日志里能查到 */
+    }
+    log(`sftp upload failed ${remote}:`, e?.message);
+    throw e;
+  }
+
+  await audit(ctx, { event: 'sftp_upload', sessionId, path: remote, size: written, overwrite: !!existing });
+  res.json({ ok: true, path: remote, size: written });
 }));
 
 

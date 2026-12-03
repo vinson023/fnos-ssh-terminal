@@ -14,7 +14,7 @@ const BASE = args.url || 'http://127.0.0.1:18080';
 const TARGET_HOST = args.host || '192.168.1.100';
 const TARGET_PORT = Number(args.port || 22);
 const TARGET_USER = args.user || 'root';
-const TARGET_PASS = args.pass || 'REDACTED';
+const TARGET_PASS = args.pass || process.env.NAS_PASSWORD || '';
 const HOLD = Number(args.hold || 0);
 
 const token = `SMOKE_${randomBytes(4).toString('hex')}`;

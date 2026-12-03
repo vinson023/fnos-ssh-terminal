@@ -27,17 +27,17 @@ const cmds = [
   ['wait', '3500'],
 
   // 1) 转发主机：192.168.1.100:2222（sshd 允许 TCP 转发）
-  ['eval', post({ name: '转发主机', host: '192.168.1.100', port: 2222, username: 'root', auth: 'password', password: 'REDACTED' })],
+  ['eval', post({ name: '转发主机', host: '192.168.1.100', port: 2222, username: 'root', auth: 'password', password: 'REPLACE_WITH_PASSWORD' })],
   ['wait', '400'],
   ['eval', 'location.reload()'],
   ['wait', '3000'],
 
   // 2) 跳板：127.0.0.1:22 经「转发主机」
-  ['eval', "fetch('/app/sshapp/api/hosts',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({name:'跳板测试',host:'127.0.0.1',port:22,username:'root',auth:'password',password:'REDACTED',proxy:{kind:'jump',jumpHostId:state.hosts.find(h=>h.name==='转发主机').id}})}).then(r=>r.json()).then(j=>JSON.stringify({id:j.host&&j.host.id,proxy:j.host&&j.host.proxy,err:j.message}))"],
+  ['eval', "fetch('/app/sshapp/api/hosts',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({name:'跳板测试',host:'127.0.0.1',port:22,username:'root',auth:'password',password:'REPLACE_WITH_PASSWORD',proxy:{kind:'jump',jumpHostId:state.hosts.find(h=>h.name==='转发主机').id}})}).then(r=>r.json()).then(j=>JSON.stringify({id:j.host&&j.host.id,proxy:j.host&&j.host.proxy,err:j.message}))"],
   ['wait', '500'],
 
   // 3) 隧道：-L 127.0.0.1:18081 -> 127.0.0.1:80
-  ['eval', "fetch('/app/sshapp/api/hosts',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({name:'隧道测试',host:'192.168.1.100',port:2222,username:'root',auth:'password',password:'REDACTED',tunnels:[{kind:'local',listenHost:'127.0.0.1',listenPort:18081,targetHost:'127.0.0.1',targetPort:80,disabled:false}]})}).then(r=>r.json()).then(j=>JSON.stringify({id:j.host&&j.host.id,tunnels:j.host&&j.host.tunnels,err:j.message}))"],
+  ['eval', "fetch('/app/sshapp/api/hosts',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({name:'隧道测试',host:'192.168.1.100',port:2222,username:'root',auth:'password',password:'REPLACE_WITH_PASSWORD',tunnels:[{kind:'local',listenHost:'127.0.0.1',listenPort:18081,targetHost:'127.0.0.1',targetPort:80,disabled:false}]})}).then(r=>r.json()).then(j=>JSON.stringify({id:j.host&&j.host.id,tunnels:j.host&&j.host.tunnels,err:j.message}))"],
   ['wait', '500'],
   ['eval', 'location.reload()'],
   ['wait', '3500'],

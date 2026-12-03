@@ -23,8 +23,10 @@ const state = {
   tab: 'hosts',
 };
 
-/* ── 终端 ─────────────────────────────────── */
-const term = new Terminal({
+// 文件面板只在本次页面加载后自动展开一次，之后尊重用户自己的选择
+let filesAutoOpened = false;
+
+/* ── 终端 ─────────────────────────────────── */const term = new Terminal({
   fontFamily: 'ui-monospace, SFMono-Regular, Menlo, Consolas, monospace',
   fontSize: 13,
   cursorBlink: true,
@@ -142,6 +144,7 @@ function handle(t, d) {
         setStatus('fail', `会话已结束（code ${d.code ?? 0}）`);
         $('btn-reconnect').hidden = false;
         $('btn-close').hidden = true;
+        window.FilesPanel?.onSessionGone();
       }
       loadSessions().catch(() => {});
       break;
@@ -280,6 +283,13 @@ function onSessionReady(d, replay) {
   if (!/^隧道 /.test($('m-arch').textContent)) $('m-arch').textContent = '已连接';
   doFit();
   send('resize', { sessionId: state.sessionId, cols: term.cols, rows: term.rows });
+  // 文件面板依附于会话（复用同一条 SSH 连接）。首次连上自动展开一次，
+  // 否则 220px 的面板只有三行，用户根本注意不到这个功能存在。
+  window.FilesPanel?.setSession(d.sessionId);
+  if (!filesAutoOpened) {
+    filesAutoOpened = true;
+    window.FilesPanel?.setExpanded(true);
+  }
   term.focus();
 }
 

@@ -16,7 +16,8 @@
     "test:proxy": "node scripts/test-proxy.mjs",
     "test:reclaim": "node scripts/test-session-reclaim.mjs",
     "test:cred": "node scripts/test-credentials.mjs",
-    "test:id": "node scripts/test-identity.mjs"
+    "test:id": "node scripts/test-identity.mjs",
+    "verify:ui": "node scripts/shot-files.mjs"
   },
   "dependencies": {
     "@xterm/addon-fit": "^0.10.0",

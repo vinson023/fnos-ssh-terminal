@@ -16,7 +16,7 @@ const cmds = [
   ['wait', '4000'],
 
   // 建一台 GBK 编码的主机
-  ['eval', post({ name: '编码测试', host: '192.168.1.100', port: 2222, username: 'root', auth: 'password', password: 'REDACTED', encoding: 'gbk', noMonitor: true })],
+  ['eval', post({ name: '编码测试', host: '192.168.1.100', port: 2222, username: 'root', auth: 'password', password: 'REPLACE_WITH_PASSWORD', encoding: 'gbk', noMonitor: true })],
   ['wait', '600'],
   ['eval', 'location.reload()'],
   ['wait', '3500'],

@@ -15,19 +15,18 @@ import { fileURLToPath } from 'node:url';
 import ssh2 from 'ssh2';
 import { WebSocket } from 'ws';
 
+import { HOME, makeFs, startFakeSsh, startFakeSshNoSftp } from './fake-sftp.mjs';
+
 import {
   normalizeRemotePath, parseMode, compareEntries, paginate, describeAttrs, modeText, mapSftpError,
 } from '../backend/lib/sftp.js';
 
-const { Server, utils } = ssh2;
-const { STATUS_CODE } = utils.sftp;
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const SRC = path.resolve(HERE, '..');
 const APP_PORT = 18126;
 const SSH_PORT = 18331;
 const DATA_DIR = path.join(os.tmpdir(), `sshapp-sftp-${Date.now()}`);
-const HOME = '/home/root';
 
 const results = [];
 function check(name, cond, extra = '') {
@@ -113,290 +112,19 @@ console.log('\n路径规范化');
   check('保留远端原始消息', e.extra.detail === 'No such file', JSON.stringify(e.extra));
 }
 
-/* ═══════════════ 第二部分：内存 SFTP 服务端 ═══════════════ */
-
-function makeFs() {
-  const now = Math.floor(Date.now() / 1000);
-  const dir = (mode = 0o040755) => ({ type: 'dir', mode, uid: 0, gid: 0, mtime: now, children: new Map() });
-  const file = (content = '', mode = 0o100644) => ({
-    type: 'file', mode, uid: 0, gid: 0, mtime: now, content: Buffer.from(content),
-  });
-  const link = (target) => ({ type: 'link', mode: 0o120777, uid: 0, gid: 0, mtime: now, target });
-
-  const root = dir();
-  const put = (p, node) => {
-    const parts = p.split('/').filter(Boolean);
-    let cur = root;
-    for (let i = 0; i < parts.length - 1; i += 1) {
-      const next = cur.children.get(parts[i]);
-      if (!next || next.type !== 'dir') throw new Error(`fake fs: ${p} 的父目录不存在`);
-      cur = next;
-    }
-    cur.children.set(parts[parts.length - 1], node);
-  };
-  const mkdir = (p, mode) => put(p, dir(mode));
-  const write = (p, content, mode) => put(p, { ...file(content, mode) });
-
-  mkdir('/home');
-  mkdir(HOME);
-  mkdir('/tmp');
-  mkdir('/etc');
-  write('/etc/passwd', 'root:x:0:0:root:/root:/bin/sh\n', 0o100644);
-  write('/home/root/readme.md', '# hello\n', 0o100644);
-  write('/home/root/notes.txt', 'notes\n', 0o100600);
-  write('/tmp/a.txt', 'aaaa\n');
-  write('/tmp/keep.txt', 'keep\n');
-  mkdir('/many');
-  for (let i = 1; i <= 5; i += 1) write(`/many/f${i}.log`, `log ${i}\n`);
-  mkdir('/secret', 0o040700);
-  write('/secret/key.pem', 'PRIVATE\n', 0o100600);
-  mkdir('/tmp/tree');
-  mkdir('/tmp/tree/sub');
-  write('/tmp/tree/sub/deep.txt', 'deep\n');
-  put('/tmp/link-to-tree', link('/tmp/tree'));
-  put('/tmp/broken-link', link('/nope'));
-
-  return { root, put, mkdir, write };
-}
-
-function nodeAt(fsdb, abs) {
-  if (abs === '/') return fsdb.root;
-  const parts = abs.split('/').filter(Boolean);
-  let cur = fsdb.root;
-  for (const part of parts) {
-    if (!cur || cur.type !== 'dir') return null;
-    cur = cur.children.get(part);
-  }
-  return cur || null;
-}
-
-function parentOf(fsdb, abs) {
-  const i = abs.lastIndexOf('/');
-  return { parent: nodeAt(fsdb, i <= 0 ? '/' : abs.slice(0, i)), name: abs.slice(i + 1) };
-}
-
-function startFakeSsh(fsdb) {
-  const { private: hostKey } = utils.generateKeyPairSync('ed25519');
-  const stats = { sftpChannels: 0, ops: [] };
-
-  const resolve = (p) => {
-    if (!p || p === '.') return HOME;
-    if (!p.startsWith('/')) return `${HOME}/${p}`;
-    return p;
-  };
-
-  const attrsOf = (node) => ({
-    mode: node.mode, uid: node.uid, gid: node.gid,
-    size: node.type === 'dir' ? 4096 : node.type === 'link' ? node.target.length : node.content.length,
-    atime: node.mtime, mtime: node.mtime,
-  });
-
-  /** 跟随符号链接（STAT 语义）；LSTAT 不跟随。 */
-  const follow = (abs, depth = 0) => {
-    const node = nodeAt(fsdb, abs);
-    if (!node || node.type !== 'link') return node;
-    if (depth > 8) return null;
-    const target = node.target.startsWith('/')
-      ? node.target
-      : `${abs.slice(0, abs.lastIndexOf('/')) || ''}/${node.target}`;
-    return follow(target, depth + 1);
-  };
-
-  const server = new Server({ hostKeys: [hostKey] }, (client) => {
-    client.on('error', () => { /* 清理阶段的对端重置，测试不关心 */ });
-    client.on('authentication', (ctx) => ctx.accept());
-    client.on('ready', () => {
-      client.on('session', (accept) => {
-        const sess = accept();
-        sess.on('pty', (a) => a && a());
-        sess.on('shell', (acceptShell) => {
-          const stream = acceptShell();
-          stream.write('FAKE-SHELL-READY\r\n');
-          stream.on('data', (d) => stream.write(d));
-        });
-        // subsystem 请求是「会话通道」上的事件，不是 client 上的——
-        // 挂错地方的表现就是 client.sftp() 永远收到 Channel open failure。
-        sess.on('sftp', (acceptSftp) => {
-          stats.sftpChannels += 1;
-          buildSftp(acceptSftp());
-        });
-      });
-
-      const buildSftp = (srv) => {
-        const handles = new Map();
-        let seq = 1;
-
-        const deny = (reqid) => srv.status(reqid, STATUS_CODE.PERMISSION_DENIED);
-        // 统一模拟一个"没权限"的区域，用来验证 403 映射
-        const guarded = (p) => resolve(p) === '/secret' || resolve(p).startsWith('/secret/');
-
-        srv.on('REALPATH', (reqid, p) => {
-          const abs = resolve(p);
-          srv.name(reqid, [{ filename: abs, longname: abs, attrs: {} }]);
-        });
-
-        srv.on('STAT', (reqid, p) => {
-          if (guarded(p)) return deny(reqid);
-          const node = follow(resolve(p));
-          if (!node) return srv.status(reqid, STATUS_CODE.NO_SUCH_FILE);
-          stats.ops.push(`stat:${resolve(p)}`);
-          return srv.attrs(reqid, attrsOf(node));
-        });
-
-        srv.on('LSTAT', (reqid, p) => {
-          if (guarded(p)) return deny(reqid);
-          const node = nodeAt(fsdb, resolve(p));
-          if (!node) return srv.status(reqid, STATUS_CODE.NO_SUCH_FILE);
-          return srv.attrs(reqid, attrsOf(node));
-        });
-
-        srv.on('READLINK', (reqid, p) => {
-          const node = nodeAt(fsdb, resolve(p));
-          if (!node || node.type !== 'link') return srv.status(reqid, STATUS_CODE.FAILURE);
-          return srv.name(reqid, [{ filename: node.target, longname: node.target, attrs: {} }]);
-        });
-
-        srv.on('OPENDIR', (reqid, p) => {
-          if (guarded(p)) return deny(reqid);
-          const abs = resolve(p);
-          const node = nodeAt(fsdb, abs);
-          if (!node) return srv.status(reqid, STATUS_CODE.NO_SUCH_FILE);
-          if (node.type !== 'dir') return srv.status(reqid, STATUS_CODE.FAILURE);
-          const id = seq;
-          seq += 1;
-          handles.set(id, {
-            dir: abs,
-            // 真实服务器也包含 . 和 ..，客户端必须自己过滤——这里刻意保留
-            items: [
-              { name: '.', node },
-              { name: '..', node: fsdb.root },
-              ...[...node.children.entries()].map(([name, child]) => ({ name, node: child })),
-            ],
-            index: 0,
-          });
-          return srv.handle(reqid, Buffer.from(String(id)));
-        });
-
-        srv.on('READDIR', (reqid, handle) => {
-          const h = handles.get(Number(handle.toString()));
-          if (!h) return srv.status(reqid, STATUS_CODE.FAILURE);
-          const batch = h.items.slice(h.index, h.index + 3); // 故意分批，逼客户端循环读
-          h.index += batch.length;
-          if (batch.length) {
-            srv.name(reqid, batch.map(({ name, node }) => ({
-              filename: name,
-              longname: `${node.mode.toString(8)} 1 root root ${attrsOf(node).size} Jan 1 00:00 ${name}`,
-              attrs: attrsOf(node),
-            })));
-          } else {
-            srv.status(reqid, STATUS_CODE.EOF);
-          }
-        });
-
-        srv.on('CLOSE', (reqid, handle) => {
-          handles.delete(Number(handle.toString()));
-          srv.status(reqid, STATUS_CODE.OK);
-        });
-
-        srv.on('MKDIR', (reqid, p, attrs) => {
-          if (guarded(p)) return deny(reqid);
-          const abs = resolve(p);
-          if (nodeAt(fsdb, abs)) return srv.status(reqid, STATUS_CODE.FAILURE);
-          const { parent, name } = parentOf(fsdb, abs);
-          if (!parent || parent.type !== 'dir') return srv.status(reqid, STATUS_CODE.NO_SUCH_FILE);
-          // 真实服务器会把 S_IFDIR 或进 attrs.mode（客户端只传权限位），
-          // 不补这一位读回来就认不出是目录——测试替身必须照做
-          parent.children.set(name, {
-            type: 'dir', mode: 0o040000 | ((attrs?.mode || 0o755) & 0o7777), uid: 0, gid: 0,
-            mtime: Math.floor(Date.now() / 1000), children: new Map(),
-          });
-          stats.ops.push(`mkdir:${abs}`);
-          return srv.status(reqid, STATUS_CODE.OK);
-        });
-
-        srv.on('RENAME', (reqid, from, to) => {
-          const a = resolve(from);
-          const b = resolve(to);
-          const node = nodeAt(fsdb, a);
-          if (!node) return srv.status(reqid, STATUS_CODE.NO_SUCH_FILE);
-          if (nodeAt(fsdb, b)) return srv.status(reqid, STATUS_CODE.FAILURE); // 多数服务器拒绝覆盖
-          const { parent, name } = parentOf(fsdb, a);
-          if (!parent) return srv.status(reqid, STATUS_CODE.NO_SUCH_FILE);
-          parent.children.delete(name);
-          const dst = parentOf(fsdb, b);
-          if (!dst.parent) return srv.status(reqid, STATUS_CODE.NO_SUCH_FILE);
-          dst.parent.children.set(dst.name, node);
-          stats.ops.push(`rename:${a}->${b}`);
-          return srv.status(reqid, STATUS_CODE.OK);
-        });
-
-        srv.on('REMOVE', (reqid, p) => {
-          if (guarded(p)) return deny(reqid);
-          const abs = resolve(p);
-          const node = nodeAt(fsdb, abs);
-          if (!node) return srv.status(reqid, STATUS_CODE.NO_SUCH_FILE);
-          if (node.type === 'dir') return srv.status(reqid, STATUS_CODE.FAILURE);
-          parentOf(fsdb, abs).parent.children.delete(parentOf(fsdb, abs).name);
-          stats.ops.push(`unlink:${abs}`);
-          return srv.status(reqid, STATUS_CODE.OK);
-        });
-
-        srv.on('RMDIR', (reqid, p) => {
-          if (guarded(p)) return deny(reqid);
-          const abs = resolve(p);
-          const node = nodeAt(fsdb, abs);
-          if (!node) return srv.status(reqid, STATUS_CODE.NO_SUCH_FILE);
-          if (node.type !== 'dir') return srv.status(reqid, STATUS_CODE.FAILURE);
-          if (node.children.size) return srv.status(reqid, STATUS_CODE.FAILURE);
-          parentOf(fsdb, abs).parent.children.delete(parentOf(fsdb, abs).name);
-          stats.ops.push(`rmdir:${abs}`);
-          return srv.status(reqid, STATUS_CODE.OK);
-        });
-
-        srv.on('SETSTAT', (reqid, p, attrs) => {
-          const node = nodeAt(fsdb, resolve(p));
-          if (!node) return srv.status(reqid, STATUS_CODE.NO_SUCH_FILE);
-          // SETSTAT 只带权限位，文件类型位必须保留（丢掉类型位就变成 unknown 了）
-          if (attrs && Number.isFinite(attrs.mode)) node.mode = (node.mode & 0o170000) | (attrs.mode & 0o7777);
-          stats.ops.push(`setstat:${resolve(p)}:${(node.mode & 0o7777).toString(8)}`);
-          return srv.status(reqid, STATUS_CODE.OK);
-        });
-      };
-    });
-  });
-
-  return new Promise((resolve) => {
-    server.listen(SSH_PORT, '127.0.0.1', () => resolve({ server, stats }));
-  });
-}
-
-/** 只开 shell、拒绝 sftp 子系统的服务器：模拟 sshd 没配 Subsystem sftp 的目标机 */
-function startFakeSshNoSftp() {
-  const { private: hostKey } = utils.generateKeyPairSync('ed25519');
-  const server = new Server({ hostKeys: [hostKey] }, (client) => {
-    client.on('error', () => { /* ignore */ });
-    client.on('authentication', (ctx) => ctx.accept());
-    client.on('ready', () => {
-      client.on('session', (accept) => {
-        const sess = accept();
-        sess.on('pty', (a) => a && a());
-        sess.on('shell', (acceptShell) => {
-          const stream = acceptShell();
-          stream.write('NO-SFTP-HERE\r\n');
-        });
-        sess.on('sftp', (accept, reject) => reject());
-      });
-    });
-  });
-  return new Promise((resolve) => server.listen(SSH_PORT + 1, '127.0.0.1', () => resolve(server)));
-}
+/* ═══════════════ 第二部分：内存 SFTP 服务端（见 fake-sftp.mjs） ═══════════════ */
 
 /* ═══════════════ 应用与 WS ═══════════════ */
 
 function startApp() {
   const child = spawn(process.execPath, ['backend/server.js'], {
     cwd: SRC,
-    env: { ...process.env, PORT: String(APP_PORT), HOST: '127.0.0.1', DATA_DIR, ALLOW_ANON: '1' },
+    env: {
+      ...process.env, PORT: String(APP_PORT), HOST: '127.0.0.1', DATA_DIR, ALLOW_ANON: '1',
+      // 故意设小，让「超限拒绝」这条分支真的跑到
+      SFTP_MAX_UPLOAD_BYTES: '4096',
+      SFTP_MAX_DOWNLOAD_BYTES: '4096',
+    },
     stdio: ['ignore', 'pipe', 'pipe'],
   });
   child.log = '';
@@ -462,8 +190,8 @@ async function openSession(hostId) {
 async function main() {
   fs.mkdirSync(DATA_DIR, { recursive: true });
   const fsdb = makeFs();
-  const { server: ssh, stats } = await startFakeSsh(fsdb);
-  const sshNoSftp = await startFakeSshNoSftp();
+  const { server: ssh, stats } = await startFakeSsh(fsdb, { port: SSH_PORT });
+  const sshNoSftp = await startFakeSshNoSftp({ port: SSH_PORT + 1 });
   const app = startApp();
   await waitHealthy();
   console.log(`\nSFTP 端到端  app=${APP_PORT} ssh=${SSH_PORT}\n`);
@@ -663,6 +391,116 @@ async function main() {
     const auditPath = path.join(DATA_DIR, 'users', 'poc', 'audit.log');
     const log = fs.existsSync(auditPath) ? fs.readFileSync(auditPath, 'utf8') : '';
     check('变更操作写入审计', /sftp_mkdir/.test(log) && /sftp_remove/.test(log), `${log.split('\n').filter(Boolean).length} 行`);
+  }
+
+  /* ── 下载：流式、Content-Disposition、上限 ── */
+  {
+    const content = 'hello 下载\n'.repeat(3);
+    fsdb.write('/tmp/dl.txt', content);
+    const r = await fetch(`${BASE}/api/sftp/download${q(`&path=${encodeURIComponent('/tmp/dl.txt')}`)}`);
+    const text = await r.text();
+    const cd = r.headers.get('content-disposition') || '';
+    check('下载 200 且内容逐字节一致', r.status === 200 && text === content, `${r.status} ${Buffer.byteLength(text)}B`);
+    check('Content-Length 等于文件大小', Number(r.headers.get('content-length')) === Buffer.byteLength(content), r.headers.get('content-length'));
+    check('Content-Disposition 有 ASCII 兜底名', /filename="dl\.txt"/.test(cd), cd);
+    check('禁止浏览器嗅探 MIME', r.headers.get('x-content-type-options') === 'nosniff');
+    check('不缓存（会话数据不该进中间缓存）', /no-store/.test(r.headers.get('cache-control') || ''));
+  }
+  {
+    fsdb.write('/tmp/中文 名.txt', 'cn\n');
+    const r = await fetch(`${BASE}/api/sftp/download${q(`&path=${encodeURIComponent('/tmp/中文 名.txt')}`)}`);
+    const cd = r.headers.get('content-disposition') || '';
+    check('中文/空格文件名按 RFC 5987 编码', /filename\*=UTF-8''%E4%B8%AD%E6%96%87%20%E5%90%8D\.txt/.test(cd), cd);
+  }
+  {
+    const r = await api('GET', `/api/sftp/download${q('&path=%2Ftmp')}`);
+    check('下载目录 → 400 SFTP_IS_DIR', r.status === 400 && r.json?.code === 'SFTP_IS_DIR', r.text.slice(0, 100));
+  }
+  {
+    fsdb.write('/tmp/big.bin', Buffer.alloc(8192, 0x41));
+    const r = await api('GET', `/api/sftp/download${q('&path=%2Ftmp%2Fbig.bin')}`);
+    check('超过下载上限 → 413（在发字节之前拒绝）', r.status === 413 && r.json?.code === 'SFTP_TOO_LARGE', r.text.slice(0, 140));
+  }
+  {
+    const r = await api('GET', `/api/sftp/download${q('&path=%2Ftmp%2Fghost.bin')}`);
+    check('下载不存在的文件 → 404', r.status === 404 && r.json?.code === 'SFTP_NOT_FOUND', r.text.slice(0, 80));
+  }
+  {
+    const r = await api('GET', `/api/sftp/download${q('&path=%2Fsecret%2Fkey.pem')}`);
+    check('无权限下载 → 403', r.status === 403 && r.json?.code === 'SFTP_PERMISSION_DENIED', r.text.slice(0, 100));
+  }
+
+  /* ── 上传：流式写入、覆盖策略、上限、半截文件清理 ── */
+  const uploadUrl = (extra) => `${BASE}/api/sftp/upload${q(extra)}`;
+  const put = (fileName, body, extra = '') =>
+    fetch(uploadUrl(`&path=${encodeURIComponent('/tmp')}&name=${encodeURIComponent(fileName)}${extra}`), {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/octet-stream' },
+      body,
+    });
+
+  {
+    const body = 'uploaded 上传内容\n';
+    const r = await put('up.txt', body);
+    const j = await r.json().catch(() => ({}));
+    check('上传成功并回报字节数', r.status === 200 && j.size === Buffer.byteLength(body), `${r.status} ${JSON.stringify(j)}`);
+    const back = await fetch(`${BASE}/api/sftp/download${q('&path=%2Ftmp%2Fup.txt')}`);
+    check('上传后读回内容一致', (await back.text()) === body);
+  }
+  {
+    const r = await put('up.txt', 'SECOND-SHOULD-NOT-WIN\n');
+    check('同名文件默认不覆盖 → 409', r.status === 409 && (await r.json()).code === 'SFTP_EXISTS');
+    const back = await fetch(`${BASE}/api/sftp/download${q('&path=%2Ftmp%2Fup.txt')}`);
+    check('被拒绝后原文件一个字节没动', (await back.text()) === 'uploaded 上传内容\n');
+  }
+  {
+    const r = await put('up.txt', 'replaced\n', '&overwrite=1');
+    check('显式 overwrite=1 才覆盖', r.status === 200);
+    const back = await fetch(`${BASE}/api/sftp/download${q('&path=%2Ftmp%2Fup.txt')}`);
+    check('覆盖后读到的是新内容', (await back.text()) === 'replaced\n');
+  }
+  {
+    const r = await put('../evil.txt', 'x');
+    check('文件名里带 ../ → 400（不能借上传写出目标目录）', r.status === 400 && (await r.json()).code === 'SFTP_PATH_INVALID');
+    const r2 = await put('x.txt', 'y', `&path=${encodeURIComponent('/tmp/up.txt')}`);
+    check('目标不是目录 → 400', r2.status === 400 && (await r2.json()).code === 'SFTP_PATH_INVALID');
+  }
+  {
+    const r = await put('toobig.bin', 'A'.repeat(8192));
+    check('超过上传上限 → 413', r.status === 413 && (await r.json()).code === 'SFTP_TOO_LARGE');
+    const st = await api('GET', `/api/sftp/stat${q('&path=%2Ftmp%2Ftoobig.bin')}`);
+    check('超限时连文件都没创建', st.status === 404);
+  }
+  {
+    // 没有 Content-Length（chunked）：只能边写边数，超了要中止并清掉半截文件
+    const chunk = Buffer.alloc(1024, 0x42);
+    let sent = 0;
+    const stream = new ReadableStream({
+      pull(controller) {
+        if (sent >= 8192) { controller.close(); return; }
+        sent += chunk.length;
+        controller.enqueue(chunk);
+      },
+    });
+    let status = 0;
+    let err = null;
+    try {
+      const r = await fetch(uploadUrl('&path=%2Ftmp&name=chunked.bin'), {
+        method: 'POST', body: stream, duplex: 'half', headers: { 'Content-Type': 'application/octet-stream' },
+      });
+      status = r.status;
+      await r.text();
+    } catch (e) {
+      err = e;
+    }
+    check('chunked 上传中途超限被中止', status === 413 || !!err, status ? `status=${status}` : String(err?.message || err));
+    const st = await api('GET', `/api/sftp/stat${q('&path=%2Ftmp%2Fchunked.bin')}`);
+    check('中止后不留下半截文件', st.status === 404, st.text.slice(0, 100));
+  }
+  {
+    const auditPath = path.join(DATA_DIR, 'users', 'poc', 'audit.log');
+    const log = fs.existsSync(auditPath) ? fs.readFileSync(auditPath, 'utf8') : '';
+    check('上传/下载写入审计', /sftp_upload/.test(log) && /sftp_download/.test(log), `${log.split('\n').filter(Boolean).length} 行`);
   }
 
   /* ── 目标机没开 SFTP 子系统 ── */

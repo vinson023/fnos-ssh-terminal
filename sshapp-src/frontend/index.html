@@ -5,7 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
 <title>SSH 终端</title>
 <link rel="stylesheet" href="./vendor/xterm.css" />
-<link rel="stylesheet" href="./app.css?v=0.1.2" />
+<link rel="stylesheet" href="./app.css?v=0.2.0" />
 </head>
 <body>
 <div class="app" id="app">
@@ -77,17 +77,58 @@
     <div class="term-host" id="term"></div>
   </main>
 
-  <!-- 右下：面板（M1 仅占位） -->
-  <section class="panel">
+  <!-- 右下：文件面板（SFTP 双栏：左侧目录树 / 右侧文件表） -->
+  <section class="panel" id="panel">
     <div class="panel-tabs">
-      <button class="tab is-active">文件</button>
+      <button class="tab is-active" data-panel="files">文件</button>
       <button class="tab" disabled>传输</button>
       <button class="tab" disabled>隧道</button>
       <button class="tab" disabled>命令</button>
+      <span class="spacer"></span>
+      <span class="files-sel" id="f-selinfo"></span>
+      <button class="icon-btn" id="files-expand" title="展开文件面板">⤢</button>
     </div>
-    <div class="panel-body">
-      <p class="placeholder">文件面板待 M2-03 实现。</p>
+
+    <div class="files" id="files">
+      <div class="files-bar">
+        <button class="icon-btn" id="f-up" title="上一级（Backspace）">↑</button>
+        <button class="icon-btn" id="f-refresh" title="刷新（F5）">⟳</button>
+        <nav class="crumbs" id="f-crumbs"></nav>
+        <span class="spacer"></span>
+        <label class="ghost sm upload-label" id="f-upload-btn" title="上传文件，也可以直接把文件拖进右侧列表">
+          上传
+          <input type="file" id="f-file" multiple hidden />
+        </label>
+        <button class="ghost sm" id="f-mkdir">新建文件夹</button>
+        <button class="ghost sm" id="f-download" disabled>下载</button>
+        <button class="ghost sm" id="f-rename" disabled>重命名</button>
+        <button class="ghost sm" id="f-chmod" disabled>权限</button>
+        <button class="ghost sm danger-btn" id="f-remove" disabled>删除</button>
+      </div>
+
+      <div class="files-body">
+        <aside class="tree" id="f-tree"></aside>
+        <div class="table-wrap" id="f-drop">
+          <table class="ftable" id="f-table">
+            <thead>
+              <tr>
+                <th data-sort="name" class="is-sort" data-dir="asc">名称</th>
+                <th data-sort="size" class="num">大小</th>
+                <th data-sort="mtime">修改时间</th>
+                <th data-sort="mode">权限</th>
+                <th data-sort="type">类型</th>
+              </tr>
+            </thead>
+            <tbody id="f-rows"></tbody>
+          </table>
+          <p class="placeholder f-empty" id="f-empty" hidden></p>
+        </div>
+      </div>
+
+      <div class="transfers" id="f-transfers" hidden></div>
     </div>
+
+    <div class="files-foot"><span id="f-status">未连接：先在左侧选择一台主机</span></div>
   </section>
 </div>
 
@@ -382,6 +423,7 @@
 
 <script src="./vendor/xterm.js"></script>
 <script src="./vendor/addon-fit.js"></script>
-<script src="./app.js?v=0.1.2"></script>
+<script src="./app.js?v=0.2.0"></script>
+<script src="./files.js?v=0.2.0"></script>
 </body>
 </html>

@@ -7,7 +7,7 @@ const cmds = [
   ['eval', "document.querySelector('#details-button')?.click()"],
   ['eval', "document.querySelector('#proceed-link')?.click()"],
   ['wait', '4000'],
-  ['eval', "state.hosts.some(h=>h.name==='测试弹窗') ? 'exists' : fetch('/app/sshapp/api/hosts',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({name:'测试弹窗',host:'192.168.1.100',port:22,username:'root',auth:'password',password:'REDACTED'})}).then(r=>r.json()).then(j=>JSON.stringify({id:j.host&&j.host.id,err:j.message}))"],
+  ['eval', "state.hosts.some(h=>h.name==='测试弹窗') ? 'exists' : fetch('/app/sshapp/api/hosts',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({name:'测试弹窗',host:'192.168.1.100',port:22,username:'root',auth:'password',password:'REPLACE_WITH_PASSWORD'})}).then(r=>r.json()).then(j=>JSON.stringify({id:j.host&&j.host.id,err:j.message}))"],
   ['wait', '800'],
   ['eval', 'location.reload()'],
   ['wait', '3500'],

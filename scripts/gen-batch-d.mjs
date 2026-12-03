@@ -13,7 +13,7 @@ const cmds = [
   ['eval', 'location.reload()'],
   ['wait', '3000'],
 
-  ['eval', "fetch('/app/sshapp/api/hosts',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({name:'隧道测试',host:'192.168.1.100',port:2222,username:'root',auth:'password',password:'REDACTED',tunnels:[{kind:'local',listenHost:'127.0.0.1',listenPort:18081,targetHost:'127.0.0.1',targetPort:5666,disabled:false},{kind:'dynamic',listenHost:'127.0.0.1',listenPort:11080,disabled:false}]})}).then(r=>r.json()).then(j=>JSON.stringify({id:j.host&&j.host.id,tunnels:j.host&&j.host.tunnels,err:j.message}))"],
+  ['eval', "fetch('/app/sshapp/api/hosts',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({name:'隧道测试',host:'192.168.1.100',port:2222,username:'root',auth:'password',password:'REPLACE_WITH_PASSWORD',tunnels:[{kind:'local',listenHost:'127.0.0.1',listenPort:18081,targetHost:'127.0.0.1',targetPort:5666,disabled:false},{kind:'dynamic',listenHost:'127.0.0.1',listenPort:11080,disabled:false}]})}).then(r=>r.json()).then(j=>JSON.stringify({id:j.host&&j.host.id,tunnels:j.host&&j.host.tunnels,err:j.message}))"],
   ['wait', '600'],
   ['eval', 'location.reload()'],
   ['wait', '3500'],

@@ -1,0 +1,362 @@
+// 内存 SFTP 服务端替身（测试与 UI 验证共用）。
+//
+// 用 ssh2 的 Server 实现一个真的 SFTP 子系统：OPENDIR/READDIR/STAT/LSTAT/
+// OPEN/READ/WRITE/CLOSE/MKDIR/RENAME/REMOVE/RMDIR/SETSTAT/READLINK/FSETSTAT。
+// 协议层真跑，才有意义——纯函数全绿但 client.sftp() 打不开的情况太常见。
+//
+// 刻意保留的"不友好"行为（真实服务器也一样）：
+//   · readdir 结果包含 . 和 ..，客户端必须自己过滤
+//   · READDIR 分批返回，逼客户端循环读
+//   · /secret 一律 PERMISSION_DENIED，用来验证 403 映射
+//   · MKDIR 时把 S_IFDIR 或进 mode（客户端只传权限位）
+import ssh2 from 'ssh2';
+
+const { Server, utils } = ssh2;
+const { STATUS_CODE } = utils.sftp;
+
+export const HOME = '/home/root';
+
+/* ═══════════════ 第二部分：内存 SFTP 服务端 ═══════════════ */
+
+export function makeFs() {
+  const now = Math.floor(Date.now() / 1000);
+  const dir = (mode = 0o040755) => ({ type: 'dir', mode, uid: 0, gid: 0, mtime: now, children: new Map() });
+  const file = (content = '', mode = 0o100644) => ({
+    type: 'file', mode, uid: 0, gid: 0, mtime: now, content: Buffer.from(content),
+  });
+  const link = (target) => ({ type: 'link', mode: 0o120777, uid: 0, gid: 0, mtime: now, target });
+
+  const root = dir();
+  const put = (p, node) => {
+    const parts = p.split('/').filter(Boolean);
+    let cur = root;
+    for (let i = 0; i < parts.length - 1; i += 1) {
+      const next = cur.children.get(parts[i]);
+      if (!next || next.type !== 'dir') throw new Error(`fake fs: ${p} 的父目录不存在`);
+      cur = next;
+    }
+    cur.children.set(parts[parts.length - 1], node);
+  };
+  const mkdir = (p, mode) => put(p, dir(mode));
+  const write = (p, content, mode) => put(p, { ...file(content, mode) });
+
+  mkdir('/home');
+  mkdir(HOME);
+  mkdir('/tmp');
+  mkdir('/etc');
+  write('/etc/passwd', 'root:x:0:0:root:/root:/bin/sh\n', 0o100644);
+  write('/home/root/readme.md', '# hello\n', 0o100644);
+  write('/home/root/notes.txt', 'notes\n', 0o100600);
+  write('/tmp/a.txt', 'aaaa\n');
+  write('/tmp/keep.txt', 'keep\n');
+  mkdir('/many');
+  for (let i = 1; i <= 5; i += 1) write(`/many/f${i}.log`, `log ${i}\n`);
+  mkdir('/secret', 0o040700);
+  write('/secret/key.pem', 'PRIVATE\n', 0o100600);
+  mkdir('/tmp/tree');
+  mkdir('/tmp/tree/sub');
+  write('/tmp/tree/sub/deep.txt', 'deep\n');
+  put('/tmp/link-to-tree', link('/tmp/tree'));
+  put('/tmp/broken-link', link('/nope'));
+
+  return { root, put, mkdir, write };
+}
+
+function nodeAt(fsdb, abs) {
+  if (abs === '/') return fsdb.root;
+  const parts = abs.split('/').filter(Boolean);
+  let cur = fsdb.root;
+  for (const part of parts) {
+    if (!cur || cur.type !== 'dir') return null;
+    cur = cur.children.get(part);
+  }
+  return cur || null;
+}
+
+function parentOf(fsdb, abs) {
+  const i = abs.lastIndexOf('/');
+  return { parent: nodeAt(fsdb, i <= 0 ? '/' : abs.slice(0, i)), name: abs.slice(i + 1) };
+}
+
+export function startFakeSsh(fsdb, { port = 18331 } = {}) {
+  const { private: hostKey } = utils.generateKeyPairSync('ed25519');
+  const stats = { sftpChannels: 0, ops: [] };
+
+  const resolve = (p) => {
+    if (!p || p === '.') return HOME;
+    if (!p.startsWith('/')) return `${HOME}/${p}`;
+    return p;
+  };
+
+  const attrsOf = (node) => ({
+    mode: node.mode, uid: node.uid, gid: node.gid,
+    size: node.type === 'dir' ? 4096 : node.type === 'link' ? node.target.length : node.content.length,
+    atime: node.mtime, mtime: node.mtime,
+  });
+
+  /** 跟随符号链接（STAT 语义）；LSTAT 不跟随。 */
+  const follow = (abs, depth = 0) => {
+    const node = nodeAt(fsdb, abs);
+    if (!node || node.type !== 'link') return node;
+    if (depth > 8) return null;
+    const target = node.target.startsWith('/')
+      ? node.target
+      : `${abs.slice(0, abs.lastIndexOf('/')) || ''}/${node.target}`;
+    return follow(target, depth + 1);
+  };
+
+  const server = new Server({ hostKeys: [hostKey] }, (client) => {
+    client.on('error', () => { /* 清理阶段的对端重置，测试不关心 */ });
+    client.on('authentication', (ctx) => ctx.accept());
+    client.on('ready', () => {
+      client.on('session', (accept) => {
+        const sess = accept();
+        sess.on('pty', (a) => a && a());
+        sess.on('shell', (acceptShell) => {
+          const stream = acceptShell();
+          stream.write('FAKE-SHELL-READY\r\n');
+          stream.on('data', (d) => stream.write(d));
+        });
+        // subsystem 请求是「会话通道」上的事件，不是 client 上的——
+        // 挂错地方的表现就是 client.sftp() 永远收到 Channel open failure。
+        sess.on('sftp', (acceptSftp) => {
+          stats.sftpChannels += 1;
+          buildSftp(acceptSftp());
+        });
+      });
+
+      const buildSftp = (srv) => {
+        const handles = new Map();
+        let seq = 1;
+
+        const deny = (reqid) => srv.status(reqid, STATUS_CODE.PERMISSION_DENIED);
+        // 统一模拟一个"没权限"的区域，用来验证 403 映射
+        const guarded = (p) => resolve(p) === '/secret' || resolve(p).startsWith('/secret/');
+
+        srv.on('REALPATH', (reqid, p) => {
+          const abs = resolve(p);
+          srv.name(reqid, [{ filename: abs, longname: abs, attrs: {} }]);
+        });
+
+        srv.on('STAT', (reqid, p) => {
+          if (guarded(p)) return deny(reqid);
+          const node = follow(resolve(p));
+          if (!node) return srv.status(reqid, STATUS_CODE.NO_SUCH_FILE);
+          stats.ops.push(`stat:${resolve(p)}`);
+          return srv.attrs(reqid, attrsOf(node));
+        });
+
+        srv.on('LSTAT', (reqid, p) => {
+          if (guarded(p)) return deny(reqid);
+          const node = nodeAt(fsdb, resolve(p));
+          if (!node) return srv.status(reqid, STATUS_CODE.NO_SUCH_FILE);
+          return srv.attrs(reqid, attrsOf(node));
+        });
+
+        srv.on('READLINK', (reqid, p) => {
+          const node = nodeAt(fsdb, resolve(p));
+          if (!node || node.type !== 'link') return srv.status(reqid, STATUS_CODE.FAILURE);
+          return srv.name(reqid, [{ filename: node.target, longname: node.target, attrs: {} }]);
+        });
+
+        srv.on('OPENDIR', (reqid, p) => {
+          if (guarded(p)) return deny(reqid);
+          const abs = resolve(p);
+          const node = nodeAt(fsdb, abs);
+          if (!node) return srv.status(reqid, STATUS_CODE.NO_SUCH_FILE);
+          if (node.type !== 'dir') return srv.status(reqid, STATUS_CODE.FAILURE);
+          const id = seq;
+          seq += 1;
+          handles.set(id, {
+            dir: abs,
+            // 真实服务器也包含 . 和 ..，客户端必须自己过滤——这里刻意保留
+            items: [
+              { name: '.', node },
+              { name: '..', node: fsdb.root },
+              ...[...node.children.entries()].map(([name, child]) => ({ name, node: child })),
+            ],
+            index: 0,
+          });
+          return srv.handle(reqid, Buffer.from(String(id)));
+        });
+
+        srv.on('READDIR', (reqid, handle) => {
+          const h = handles.get(Number(handle.toString()));
+          if (!h) return srv.status(reqid, STATUS_CODE.FAILURE);
+          const batch = h.items.slice(h.index, h.index + 3); // 故意分批，逼客户端循环读
+          h.index += batch.length;
+          if (batch.length) {
+            srv.name(reqid, batch.map(({ name, node }) => ({
+              filename: name,
+              longname: `${node.mode.toString(8)} 1 root root ${attrsOf(node).size} Jan 1 00:00 ${name}`,
+              attrs: attrsOf(node),
+            })));
+          } else {
+            srv.status(reqid, STATUS_CODE.EOF);
+          }
+        });
+
+        srv.on('CLOSE', (reqid, handle) => {
+          handles.delete(Number(handle.toString()));
+          srv.status(reqid, STATUS_CODE.OK);
+        });
+
+        /* 文件句柄：下载走 OPEN+READ，上传走 OPEN+WRITE，CLOSE 复用上面的删除逻辑 */
+        srv.on('OPEN', (reqid, p, pflags, attrs) => {
+          if (guarded(p)) return deny(reqid);
+          const abs = resolve(p);
+          const flags = Number(pflags) || 0;
+          const wantWrite = (flags & 0x00000002) !== 0;
+          const creat = (flags & 0x00000008) !== 0;
+          const trunc = (flags & 0x00000010) !== 0;
+          const excl = (flags & 0x00000020) !== 0;
+
+          let node = nodeAt(fsdb, abs);
+          if (!node) {
+            if (!creat) return srv.status(reqid, STATUS_CODE.NO_SUCH_FILE);
+            const { parent, name } = parentOf(fsdb, abs);
+            if (!parent || parent.type !== 'dir') return srv.status(reqid, STATUS_CODE.NO_SUCH_FILE);
+            node = {
+              type: 'file', mode: 0o100000 | ((attrs?.mode || 0o644) & 0o7777),
+              uid: 0, gid: 0, mtime: Math.floor(Date.now() / 1000), content: Buffer.alloc(0),
+            };
+            parent.children.set(name, node);
+            stats.ops.push(`create:${abs}`);
+          } else {
+            if (excl) return srv.status(reqid, STATUS_CODE.FAILURE);
+            if (node.type !== 'file') return srv.status(reqid, STATUS_CODE.FAILURE);
+            if (trunc && wantWrite) {
+              node.content = Buffer.alloc(0);
+              node.mtime = Math.floor(Date.now() / 1000);
+            }
+          }
+          const id = seq;
+          seq += 1;
+          handles.set(id, { file: abs, node, index: 0 });
+          return srv.handle(reqid, Buffer.from(String(id)));
+        });
+
+        srv.on('READ', (reqid, handle, offset, length) => {
+          const h = handles.get(Number(handle.toString()));
+          if (!h || !h.node) return srv.status(reqid, STATUS_CODE.FAILURE);
+          const buf = h.node.content;
+          if (offset >= buf.length) return srv.status(reqid, STATUS_CODE.EOF);
+          const end = Math.min(buf.length, offset + length);
+          return srv.data(reqid, buf.subarray(offset, end));
+        });
+
+        srv.on('WRITE', (reqid, handle, offset, data) => {
+          const h = handles.get(Number(handle.toString()));
+          if (!h || !h.node) return srv.status(reqid, STATUS_CODE.FAILURE);
+          const need = offset + data.length;
+          if (h.node.content.length < need) {
+            const grown = Buffer.alloc(need);
+            h.node.content.copy(grown);
+            h.node.content = grown;
+          }
+          data.copy(h.node.content, offset);
+          h.node.mtime = Math.floor(Date.now() / 1000);
+          return srv.status(reqid, STATUS_CODE.OK);
+        });
+
+        // createWriteStream 打开后会 fchmod；不实现它的话请求会一直悬着，
+        // 直到我们自己的 15s 超时（测试会变成"莫名其妙很慢"）
+        srv.on('FSETSTAT', (reqid, handle, attrs) => {
+          const h = handles.get(Number(handle.toString()));
+          if (!h || !h.node) return srv.status(reqid, STATUS_CODE.FAILURE);
+          if (attrs && Number.isFinite(attrs.mode)) h.node.mode = (h.node.mode & 0o170000) | (attrs.mode & 0o7777);
+          return srv.status(reqid, STATUS_CODE.OK);
+        });
+
+        srv.on('MKDIR', (reqid, p, attrs) => {
+          if (guarded(p)) return deny(reqid);
+          const abs = resolve(p);
+          if (nodeAt(fsdb, abs)) return srv.status(reqid, STATUS_CODE.FAILURE);
+          const { parent, name } = parentOf(fsdb, abs);
+          if (!parent || parent.type !== 'dir') return srv.status(reqid, STATUS_CODE.NO_SUCH_FILE);
+          // 真实服务器会把 S_IFDIR 或进 attrs.mode（客户端只传权限位），
+          // 不补这一位读回来就认不出是目录——测试替身必须照做
+          parent.children.set(name, {
+            type: 'dir', mode: 0o040000 | ((attrs?.mode || 0o755) & 0o7777), uid: 0, gid: 0,
+            mtime: Math.floor(Date.now() / 1000), children: new Map(),
+          });
+          stats.ops.push(`mkdir:${abs}`);
+          return srv.status(reqid, STATUS_CODE.OK);
+        });
+
+        srv.on('RENAME', (reqid, from, to) => {
+          const a = resolve(from);
+          const b = resolve(to);
+          const node = nodeAt(fsdb, a);
+          if (!node) return srv.status(reqid, STATUS_CODE.NO_SUCH_FILE);
+          if (nodeAt(fsdb, b)) return srv.status(reqid, STATUS_CODE.FAILURE); // 多数服务器拒绝覆盖
+          const { parent, name } = parentOf(fsdb, a);
+          if (!parent) return srv.status(reqid, STATUS_CODE.NO_SUCH_FILE);
+          parent.children.delete(name);
+          const dst = parentOf(fsdb, b);
+          if (!dst.parent) return srv.status(reqid, STATUS_CODE.NO_SUCH_FILE);
+          dst.parent.children.set(dst.name, node);
+          stats.ops.push(`rename:${a}->${b}`);
+          return srv.status(reqid, STATUS_CODE.OK);
+        });
+
+        srv.on('REMOVE', (reqid, p) => {
+          if (guarded(p)) return deny(reqid);
+          const abs = resolve(p);
+          const node = nodeAt(fsdb, abs);
+          if (!node) return srv.status(reqid, STATUS_CODE.NO_SUCH_FILE);
+          if (node.type === 'dir') return srv.status(reqid, STATUS_CODE.FAILURE);
+          parentOf(fsdb, abs).parent.children.delete(parentOf(fsdb, abs).name);
+          stats.ops.push(`unlink:${abs}`);
+          return srv.status(reqid, STATUS_CODE.OK);
+        });
+
+        srv.on('RMDIR', (reqid, p) => {
+          if (guarded(p)) return deny(reqid);
+          const abs = resolve(p);
+          const node = nodeAt(fsdb, abs);
+          if (!node) return srv.status(reqid, STATUS_CODE.NO_SUCH_FILE);
+          if (node.type !== 'dir') return srv.status(reqid, STATUS_CODE.FAILURE);
+          if (node.children.size) return srv.status(reqid, STATUS_CODE.FAILURE);
+          parentOf(fsdb, abs).parent.children.delete(parentOf(fsdb, abs).name);
+          stats.ops.push(`rmdir:${abs}`);
+          return srv.status(reqid, STATUS_CODE.OK);
+        });
+
+        srv.on('SETSTAT', (reqid, p, attrs) => {
+          const node = nodeAt(fsdb, resolve(p));
+          if (!node) return srv.status(reqid, STATUS_CODE.NO_SUCH_FILE);
+          // SETSTAT 只带权限位，文件类型位必须保留（丢掉类型位就变成 unknown 了）
+          if (attrs && Number.isFinite(attrs.mode)) node.mode = (node.mode & 0o170000) | (attrs.mode & 0o7777);
+          stats.ops.push(`setstat:${resolve(p)}:${(node.mode & 0o7777).toString(8)}`);
+          return srv.status(reqid, STATUS_CODE.OK);
+        });
+      };
+    });
+  });
+
+  return new Promise((resolve) => {
+    server.listen(port, '127.0.0.1', () => resolve({ server, stats }));
+  });
+}
+
+/** 只开 shell、拒绝 sftp 子系统的服务器：模拟 sshd 没配 Subsystem sftp 的目标机 */
+export function startFakeSshNoSftp({ port = 18332 } = {}) {
+  const { private: hostKey } = utils.generateKeyPairSync('ed25519');
+  const server = new Server({ hostKeys: [hostKey] }, (client) => {
+    client.on('error', () => { /* ignore */ });
+    client.on('authentication', (ctx) => ctx.accept());
+    client.on('ready', () => {
+      client.on('session', (accept) => {
+        const sess = accept();
+        sess.on('pty', (a) => a && a());
+        sess.on('shell', (acceptShell) => {
+          const stream = acceptShell();
+          stream.write('NO-SFTP-HERE\r\n');
+        });
+        sess.on('sftp', (accept, reject) => reject());
+      });
+    });
+  });
+  return new Promise((resolve) => server.listen(port, '127.0.0.1', () => resolve(server)));
+}
