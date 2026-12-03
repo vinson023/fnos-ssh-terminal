@@ -286,8 +286,248 @@ async function main() {
   check('选「取消」后编辑器还在，内容没丢',
     (await cdp.eval(`document.getElementById('editor-modal').hidden === false && document.getElementById('ed-text').value.endsWith('// 不想保存\\n')`)) === true);
 
+  /* ── 8. 语法高亮：有着色、和输入层对齐、可开关 ── */
+  await cdp.eval(`document.getElementById('ed-close').click()`);
+  await cdp.until(`!document.getElementById('confirm-modal').hidden`, 5000);
+  await cdp.eval(`document.getElementById('confirm-ok').click()`); // 放弃修改
+  await waitEditor(false);
+
+  await openFile('app.js');
+  await waitEditor(true);
+  await sleep(150); // 着色是 40ms 防抖，读太快会看到空层
+
+  const hl = await cdp.eval(`(() => {
+    const code = document.getElementById('ed-hl-code');
+    const ta = document.getElementById('ed-text');
+    const k = code.querySelector('.hl-k');
+    const s = code.querySelector('.hl-s');
+    const t = ta.getBoundingClientRect();
+    const cs = getComputedStyle(ta);
+    const padTop = parseFloat(cs.paddingTop);
+    const padLeft = parseFloat(cs.paddingLeft);
+    return {
+      keywords: [...code.querySelectorAll('.hl-k')].map((n) => n.textContent),
+      strings: [...code.querySelectorAll('.hl-s')].map((n) => n.textContent),
+      lineHeight: parseFloat(cs.lineHeight),
+      kTop: Math.round(k.getBoundingClientRect().top - t.top - padTop),
+      kLeft: Math.round(k.getBoundingClientRect().left - t.left - padLeft),
+      sTop: Math.round(s.getBoundingClientRect().top - t.top - padTop),
+      kColor: getComputedStyle(k).color,
+      baseColor: getComputedStyle(document.body).color,
+      pressed: document.getElementById('ed-hl-btn').getAttribute('aria-pressed'),
+      meta: document.getElementById('ed-meta').textContent,
+      // 两层必须共用同一套字体度量，差一点长文件里就会"越往下越歪"
+      sameFont: cs.font === getComputedStyle(document.getElementById('ed-hl')).font,
+      samePad: getComputedStyle(document.getElementById('ed-hl')).padding === cs.padding,
+    };
+  })()`);
+
+  check('关键字被着色', hl.keywords.includes('function') && hl.keywords.includes('const'), JSON.stringify(hl.keywords.slice(0, 4)));
+  check('模板字符串整段算字符串', hl.strings.includes('`hi ${name}`'), JSON.stringify(hl.strings));
+  check('着色不是默认色（真的上了颜色）', hl.kColor !== hl.baseColor, `${hl.kColor} vs ${hl.baseColor}`);
+  check('状态栏标出语言', /JavaScript/.test(hl.meta), hl.meta);
+  check('着色层与输入层字体/内边距完全一致', hl.sameFont === true && hl.samePad === true);
+  // 垂直方向不能用 span 的 rect 直接和 padding 比：inline 盒子的高度只有字号那么高，
+  // 会在 20px 行高里居中，天然差半个行距（实测 3px）。真正要对齐的是行距和横向起点。
+  check('首行横向零偏移', hl.kLeft === 0, String(hl.kLeft));
+  check('首行垂直只在半个行距内（inline 盒居中）', Math.abs(hl.kTop) <= 4, String(hl.kTop));
+  check('两行之间的行距与 textarea 完全一致', hl.sTop - hl.kTop === Math.round(hl.lineHeight),
+    `${hl.sTop - hl.kTop} vs ${hl.lineHeight}`);
+  check('高亮按钮初始为开启', hl.pressed === 'true');
+
+  await cdp.eval(`document.getElementById('ed-hl-btn').click()`);
+  await sleep(60);
+  const hlOff = await cdp.eval(`({
+    noHl: document.getElementById('ed-code').classList.contains('no-hl'),
+    color: getComputedStyle(document.getElementById('ed-text')).color,
+    pressed: document.getElementById('ed-hl-btn').getAttribute('aria-pressed'),
+    empty: document.getElementById('ed-hl-code').textContent === '',
+    stored: localStorage.getItem('sshapp.editor.hl'),
+  })`);
+  check('点高亮按钮后切到纯文本（文字重新可见）',
+    hlOff.noHl === true && hlOff.color !== 'rgba(0, 0, 0, 0)', hlOff.color);
+  check('关掉后着色层被清空（不会在滚动时露出来）', hlOff.empty === true);
+  check('开关状态写进 localStorage', hlOff.pressed === 'false' && hlOff.stored === '0', hlOff.stored);
+
+  await cdp.eval(`document.getElementById('ed-hl-btn').click()`);
+  await sleep(80);
+  check('再点一次恢复着色', (await cdp.eval(`document.querySelectorAll('#ed-hl-code .hl-k').length > 0`)) === true);
+
+  /* 长行横向滚动时着色层必须跟着走（只同步纵向会让第一个长行之后全错位） */
+  await cdp.eval(`(() => {
+    const ta = document.getElementById('ed-text');
+    ta.focus();
+    ta.setSelectionRange(ta.value.length, ta.value.length);
+  })()`);
+  await cdp.send('Input.insertText', { text: `const long = "${'x'.repeat(240)}";\n` });
+  await sleep(120);
+  await cdp.eval(`(() => {
+    const ta = document.getElementById('ed-text');
+    ta.scrollLeft = 100;
+    ta.scrollTop = 20;
+  })()`);
+  await sleep(80);
+  const scrolled = await cdp.eval(`({
+    left: document.getElementById('ed-text').scrollLeft,
+    top: document.getElementById('ed-text').scrollTop,
+    hl: document.getElementById('ed-hl-code').style.transform,
+    gutter: document.getElementById('ed-nums').style.transform,
+  })`);
+  check('长行真的产生了横向滚动', scrolled.left > 0, String(scrolled.left));
+  check('着色层跟着横向+纵向滚动', scrolled.hl === `translate(${-scrolled.left}px, ${-scrolled.top}px)`,
+    `${scrolled.hl} @ ${scrolled.left},${scrolled.top}`);
+  check('行号槽仍只跟纵向', scrolled.gutter === `translateY(${-scrolled.top}px)`, scrolled.gutter);
+
+  await cdp.eval(`document.getElementById('ed-close').click()`);
+  await cdp.until(`!document.getElementById('confirm-modal').hidden`, 5000);
+  await cdp.eval(`document.getElementById('confirm-ok').click()`);
+  await waitEditor(false);
+
+  /* ── 9. 新建文件：保存前不落盘，保存后才出现 ── */
+  const ctrlS = async () => {
+    for (const type of ['rawKeyDown', 'keyUp']) {
+      await cdp.send('Input.dispatchKeyEvent', {
+        type, modifiers: 2, key: 's', code: 'KeyS', windowsVirtualKeyCode: 83, nativeVirtualKeyCode: 83,
+      });
+    }
+  };
+  const openNew = async (name) => {
+    await cdp.eval(`document.getElementById('f-newfile').click()`);
+    await cdp.until(`document.getElementById('newfile-modal').hidden === false`, 5000);
+    await cdp.eval(`(() => {
+      const i = document.getElementById('nf-name');
+      i.focus();
+      i.value = '';
+    })()`);
+    await cdp.send('Input.insertText', { text: name });
+    await cdp.eval(`document.getElementById('nf-ok').click()`);
+  };
+
+  const NEW_PATH = `${HOME}/新建.conf`;
+  await openNew('新建.conf');
+  await waitEditor(true);
+  const fresh = await cdp.eval(`({
+    name: document.getElementById('ed-name').textContent,
+    path: document.getElementById('ed-path').textContent,
+    value: document.getElementById('ed-text').value,
+    meta: document.getElementById('ed-meta').textContent,
+    msg: document.getElementById('ed-msg').textContent,
+    saveDisabled: document.getElementById('ed-save').disabled,
+    lang: window.FileEditor.lang,
+    isNew: window.FileEditor.isNew,
+  })`);
+  check('新建后进入编辑器，路径是当前目录 + 文件名', fresh.path === NEW_PATH && fresh.name === '新建.conf', fresh.path);
+  check('新文件是空的，还没写进远端', fresh.value === '' && nodeAt(NEW_PATH) === undefined);
+  check('空的新文件也允许直接保存', fresh.saveDisabled === false);
+  check('按扩展名认出语言', fresh.lang === 'ini', fresh.lang);
+  check('状态栏按新文件显示（0 B / 644）', /0 B/.test(fresh.meta) && /644/.test(fresh.meta), fresh.meta);
+  check('提示"保存后才写入远端"', /保存后/.test(fresh.msg), fresh.msg);
+
+  await cdp.eval(`(() => {
+    const ta = document.getElementById('ed-text');
+    ta.focus();
+    ta.setSelectionRange(0, 0);
+  })()`);
+  await cdp.send('Input.insertText', { text: 'server_name 新站;\n' });
+  await ctrlS();
+  await cdp.until(`/已创建/.test(document.getElementById('ed-msg').textContent)`, 10000);
+  check('Ctrl+S 后远端才真的出现这个文件', remoteText(NEW_PATH) === 'server_name 新站;\n',
+    JSON.stringify(remoteText(NEW_PATH)));
+  check('新文件权限 644（不被 umask 削掉）', ((nodeAt(NEW_PATH).mode & 0o777).toString(8)) === '644',
+    (nodeAt(NEW_PATH).mode & 0o777).toString(8));
+  check('保存后不再处于"新建"状态', (await cdp.eval(`window.FileEditor.isNew`)) === false);
+  await cdp.until(`!!document.querySelector('#f-rows tr.is-sel .flabel')`, 5000);
+  check('列表里新文件被自动选中', (await cdp.eval(`document.querySelector('#f-rows tr.is-sel .flabel').textContent`)) === '新建.conf');
+
+  /* ── 10. 新建撞名：默认不覆盖，明确点"仍然覆盖"才动 ── */
+  await cdp.eval(`document.getElementById('ed-close').click()`);
+  await waitEditor(false);
+  await openNew('新建.conf');
+  await waitEditor(true);
+  await cdp.eval(`(() => {
+    const ta = document.getElementById('ed-text');
+    ta.focus();
+    ta.setSelectionRange(0, 0);
+  })()`);
+  await cdp.send('Input.insertText', { text: '覆盖后\n' });
+  await cdp.eval(`document.getElementById('ed-save').click()`);
+  await cdp.until(`document.getElementById('ed-conflict').hidden === false`, 8000);
+  const dup = await cdp.eval(`({
+    text: document.getElementById('ed-conflict-text').textContent,
+    reloadHidden: document.getElementById('ed-reload2').hidden,
+    local: document.getElementById('ed-text').value,
+  })`);
+  check('撞名时提示"已经存在"而不是静默覆盖', /已经存在/.test(dup.text), dup.text.slice(0, 40));
+  check('撞名时不给"重新加载"（新文件没有版本可重载）', dup.reloadHidden === true);
+  check('撞名被拒时本地内容仍在', dup.local === '覆盖后\n');
+  check('撞名被拒时远端原文件没动', remoteText(NEW_PATH) === 'server_name 新站;\n', JSON.stringify(remoteText(NEW_PATH)));
+
+  await cdp.eval(`document.getElementById('ed-force').click()`);
+  await cdp.until(`document.getElementById('ed-conflict').hidden === true
+    && /已创建|已保存/.test(document.getElementById('ed-msg').textContent)`, 10000);
+  check('点「仍然覆盖」后内容被替换', remoteText(NEW_PATH) === '覆盖后\n', JSON.stringify(remoteText(NEW_PATH)));
+
+  /* ── 11. 非法文件名就地报错；取消不留下空文件 ── */
+  await cdp.eval(`document.getElementById('ed-close').click()`);
+  await waitEditor(false);
+  await cdp.eval(`document.getElementById('f-newfile').click()`);
+  await cdp.until(`document.getElementById('newfile-modal').hidden === false`, 5000);
+  const dirHint = await cdp.eval(`document.getElementById('nf-dir').textContent`);
+  check('新建弹窗显示当前目录', dirHint === HOME, dirHint);
+  const nfShot = await cdp.send('Page.captureScreenshot', { format: 'png' });
+  fs.writeFileSync(path.join(ROOT, 'shots', '18-newfile.png'), Buffer.from(nfShot.data, 'base64'));
+  await cdp.eval(`(() => {
+    const i = document.getElementById('nf-name');
+    i.focus();
+    i.value = 'a/b';
+  })()`);
+  await cdp.eval(`document.getElementById('nf-ok').click()`);
+  await sleep(80);
+  const bad = await cdp.eval(`({
+    modal: document.getElementById('newfile-modal').hidden === false,
+    err: document.getElementById('nf-err').textContent,
+    editor: document.getElementById('editor-modal').hidden === true,
+  })`);
+  check('文件名带 / 就地报错，不打开编辑器', bad.modal && bad.editor && /不能包含/.test(bad.err), bad.err);
+
+  for (const type of ['rawKeyDown', 'keyUp']) {
+    await cdp.send('Input.dispatchKeyEvent', {
+      type, key: 'Escape', code: 'Escape', windowsVirtualKeyCode: 27, nativeVirtualKeyCode: 27,
+    });
+  }
+  await cdp.until(`document.getElementById('newfile-modal').hidden`, 5000);
+  check('Esc 关掉新建弹窗，且没有连带关掉别的东西',
+    (await cdp.eval(`document.getElementById('editor-modal').hidden`)) === true);
+
+  await openNew('幽灵.txt');
+  await waitEditor(true);
+  await cdp.eval(`document.getElementById('ed-close').click()`);
+  await waitEditor(false);
+  check('建了又取消：远端不会留下空文件', nodeAt(`${HOME}/幽灵.txt`) === undefined);
+
+  /* 无扩展名 → 纯文本：高亮按钮该禁用，而不是假装能着色 */
+  await openNew('notes');
+  await waitEditor(true);
+  const plainFile = await cdp.eval(`({
+    lang: window.FileEditor.lang,
+    disabled: document.getElementById('ed-hl-btn').disabled,
+    noHl: document.getElementById('ed-code').classList.contains('no-hl'),
+    meta: document.getElementById('ed-meta').textContent,
+  })`);
+  check('无扩展名文件按纯文本处理', plainFile.lang === 'plain' && plainFile.noHl === true, plainFile.lang);
+  check('纯文本时高亮按钮禁用并说明原因', plainFile.disabled === true);
+  await cdp.eval(`document.getElementById('ed-close').click()`);
+  await waitEditor(false);
+
+  /* 收尾截图：开一个真文件，让着色层出现在画面里 */
+  await openFile('app.js');
+  await waitEditor(true);
+  await sleep(200);
+
   const shot = await cdp.send('Page.captureScreenshot', { format: 'png' });
   fs.writeFileSync(path.join(ROOT, 'shots', '16-editor.png'), Buffer.from(shot.data, 'base64'));
+  const shot2 = await cdp.send('Page.captureScreenshot', { format: 'png' });
+  fs.writeFileSync(path.join(ROOT, 'shots', '17-highlight.png'), Buffer.from(shot2.data, 'base64'));
 
   check('控制台无报错', cdp.logs.length === 0, cdp.logs.join(' | '));
   if (cdp.logs.length) console.log('\n--- 控制台 ---\n' + cdp.logs.join('\n'));

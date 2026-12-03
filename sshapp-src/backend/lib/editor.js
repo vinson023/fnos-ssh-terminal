@@ -172,6 +172,115 @@ export function applyEol(text, eol) {
   return t;
 }
 
+/* ───────────────────────── 新建 ───────────────────────── */
+
+/**
+ * 校验用户输入的文件名。
+ *
+ * 只拒绝"肯定会出事"的输入，不做过度的白名单：中文、空格、点开头（.env、
+ * .gitignore）都是合法文件名，一封了之只会逼用户去终端里绕。
+ *   · 空、`/`（含路径成分就不叫"文件名"了）、NUL
+ *   · `.` 与 `..`（前者等于目录本身，后者是穿越）
+ *   · 超过 255 字节（ext4/xfs 的单个文件名上限）
+ */
+export function validateFileName(name) {
+  const s = String(name ?? '');
+  if (!s.trim()) throw new SshError('BAD_REQUEST', '文件名不能为空');
+  if (s.includes('/')) throw new SshError('BAD_REQUEST', '文件名里不能包含 “/”，请在上方选择目录');
+  if (s.includes('\0')) throw new SshError('BAD_REQUEST', '文件名里不能包含 NUL 字符');
+  if (s === '.' || s === '..') throw new SshError('BAD_REQUEST', `“${s}” 不是合法的文件名`);
+  if (/[\x00-\x1f\x7f]/.test(s)) throw new SshError('BAD_REQUEST', '文件名里不能包含控制字符');
+  if (Buffer.byteLength(s, 'utf8') > 255) throw new SshError('BAD_REQUEST', '文件名超过 255 字节');
+  return s;
+}
+
+/**
+ * 在指定目录下新建一个文本文件。
+ *
+ * 之所以不给 `write-text` 加个 `create: true` 开关，而是单独开一个入口：
+ * 保存的语义是"覆盖我已经读到的那个版本"（必须带 baseHash），新建的语义是
+ * "这个名字还不存在"。混在一起后，`force` 就同时意味着"覆盖别人的修改"和
+ * "覆盖别人刚建的文件"，冲突提示没法写清楚。
+ *
+ * 默认拒绝覆盖已存在的文件（SFTP_EXISTS），只有用户明确点"仍然覆盖"才传 force。
+ */
+export async function createTextFile(svc, dir, name, opts = {}) {
+  const {
+    text = '',
+    encoding = 'utf8',
+    bom = false,
+    eol = 'lf',
+    mode = 0o644,
+    force = false,
+    maxBytes = MAX_EDIT_BYTES,
+  } = opts;
+
+  const clean = validateFileName(name);
+  const enc = String(encoding || 'utf8').toLowerCase();
+  if (!isEncoding(enc)) throw new SshError('SFTP_BAD_ENCODING', `不支持的编码：${encoding}`);
+  if (typeof text !== 'string') throw new SshError('BAD_REQUEST', 'text 必须是字符串');
+
+  // 目录本身必须存在且真的是目录：把文件写到一个不存在的路径，
+  // 用户看到的是"创建成功"但列表里什么都没有（rename 到不存在的目录会失败，
+  // 有的服务器却回 OK）。
+  const base = await svc.realpath(dir || '.');
+  const dirStat = await svc.stat(base);
+  if (dirStat.type !== 'dir') {
+    throw new SshError('SFTP_NOT_A_DIR', `${base} 不是目录`, { path: base });
+  }
+
+  const join = (d, n) => (d === '/' ? `/${n}` : `${d.replace(/\/+$/, '')}/${n}`);
+  let target = join(base, clean);
+
+  // lstat 而不是 stat：目标是断链时，stat 会报"不存在"，
+  // 那就会在链接旁边真的建出一个同名文件，把链接遮蔽掉
+  let existing = null;
+  try {
+    existing = await svc.lstat(target);
+  } catch (e) {
+    if (e.code !== 'SFTP_NOT_FOUND') throw e;
+  }
+
+  if (existing) {
+    if (existing.type === 'dir') {
+      throw new SshError('SFTP_EXISTS', `「${clean}」已经是一个目录`, { path: target, exists: true });
+    }
+    if (!force) {
+      throw new SshError('SFTP_EXISTS', `「${clean}」已经存在`, { path: target, exists: true });
+    }
+    // 覆盖一个符号链接时写到它指向的真实文件，别把链接替换成普通文件
+    if (existing.type === 'symlink') target = await svc.realpath(target);
+  }
+
+  const out = encodeText(applyEol(toLf(text), eol || 'lf'), enc, bom === true);
+  if (out.length > maxBytes) {
+    throw new SshError('SFTP_TOO_LARGE', `内容 ${fmtBytes(out.length)} 超过上限 ${fmtBytes(maxBytes)}`, {
+      size: out.length,
+      limit: maxBytes,
+    });
+  }
+
+  // 覆盖已有文件时沿用它的权限位；新建才用传入的 mode
+  const finalMode = existing ? (parseInt(existing.mode, 8) || mode) : mode;
+  await svc.writeBufferAtomic(target, out, { mode: finalMode });
+
+  const after = await svc.stat(target);
+  return {
+    ok: true,
+    created: !existing,
+    path: after.path,
+    name: clean,
+    dir: base,
+    size: out.length,
+    mtime: after.mtime,
+    mode: after.mode,
+    hash: sha256(out),
+    encoding: enc,
+    eol: eol || 'lf',
+    bytes: out.length,
+  };
+}
+
 /* ───────────────────────── 读 ───────────────────────── */
 
 /**

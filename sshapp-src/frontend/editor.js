@@ -19,6 +19,12 @@ window.FileEditor = (() => {
   const EOL_TEXT = { lf: 'LF', crlf: 'CRLF', cr: 'CR' };
   const EOL_HINT = { lf: 'Unix 换行', crlf: 'Windows 换行', cr: '旧 Mac 换行' };
 
+  /* 超过这个长度就不着色了。正则是线性的，2 MiB 也能跑，但每敲一个字都重刷
+     一遍整篇会让输入明显发涩；而这么大的文件基本是日志，也没什么好着色的。 */
+  const HL_MAX = 200 * 1024;
+
+  const HL_KEY = 'sshapp.editor.hl';
+
   const S = {
     open: false,
     path: null,
@@ -29,6 +35,11 @@ window.FileEditor = (() => {
     dirty: false,
     saving: false,
     lines: 0,
+    // 新建：还没写到远端，首次保存走 create-text 而不是 write-text
+    isNew: false,
+    dir: null,
+    lang: 'plain',
+    hlOn: localStorage.getItem(HL_KEY) !== '0',
   };
 
   /* ── 小工具 ─────────────────────────────── */
@@ -118,6 +129,40 @@ window.FileEditor = (() => {
   function syncScroll() {
     const ta = el('ed-text');
     el('ed-nums').style.transform = `translateY(${-ta.scrollTop}px)`;
+    // 着色层要跟着横向一起滚：长行不折行，只同步纵坐标会从第一个长行开始错位
+    el('ed-hl-code').style.transform = `translate(${-ta.scrollLeft}px, ${-ta.scrollTop}px)`;
+  }
+
+  /* ── 语法高亮 ───────────────────────────── */
+
+  function hlActive() {
+    return S.hlOn && S.lang !== 'plain' && el('ed-text').value.length <= HL_MAX;
+  }
+
+  function renderHighlight() {
+    const ta = el('ed-text');
+    const box = el('ed-code');
+    const code = el('ed-hl-code');
+    const on = hlActive();
+    box.classList.toggle('no-hl', !on);
+    if (!on) {
+      // 清空而不是留着上一次的内容：否则关掉高亮后滚动，底下的彩色文字会露出来
+      if (code.textContent) code.textContent = '';
+      return;
+    }
+    let html = window.Highlight.render(ta.value, S.lang);
+    // pre 的末尾换行不一定撑出一行，而 textarea 里光标能停在那一行上，
+    // 补一个换行让两层的行数严格对齐
+    if (ta.value.endsWith('\n')) html += '\n';
+    code.innerHTML = html;
+    syncScroll();
+  }
+
+  // 每次输入都重排整篇会掉帧；40ms 足够吞掉连续键入，又不至于让人看出延迟
+  let hlTimer = null;
+  function scheduleHighlight() {
+    clearTimeout(hlTimer);
+    hlTimer = setTimeout(renderHighlight, 40);
   }
 
   function renderCursor() {
@@ -143,7 +188,8 @@ window.FileEditor = (() => {
 
   function syncSaveBtn() {
     const btn = el('ed-save');
-    btn.disabled = !S.dirty || S.saving;
+    // 新文件即使还是空的也能保存——否则用户建完一个空配置就得先乱敲一个字符
+    btn.disabled = (!S.dirty && !S.isNew) || S.saving;
     btn.textContent = S.saving ? '保存中…' : '保存';
   }
 
@@ -158,22 +204,46 @@ window.FileEditor = (() => {
       EOL_TEXT[m.eol] || 'LF',
     ];
     if (m.bom) bits.push('BOM');
+    const langName = window.Highlight?.label?.(S.lang) || '';
+    if (langName) bits.push(S.lang === 'plain' ? '纯文本' : (hlActive() ? langName : `${langName}·未着色`));
     bits.push(`${fmtSize(m.size)}${S.dirty ? ' · 未保存' : ''}`, `${S.lines} 行`, m.mode ? `权限 ${m.mode}` : '');
     el('ed-meta').textContent = bits.filter(Boolean).join(' · ');
     el('ed-meta').title = `修改时间 ${fmtTime(m.mtime)}${m.warn ? `\n${m.warn}` : ''}`;
   }
 
+  function syncHlBtn() {
+    const btn = el('ed-hl-btn');
+    if (!btn) return;
+    const usable = S.lang !== 'plain';
+    btn.disabled = !usable;
+    btn.setAttribute('aria-pressed', hlActive() ? 'true' : 'false');
+    btn.title = !usable
+      ? '这个文件没有可用的高亮规则'
+      : el('ed-text').value.length > HL_MAX
+        ? `文件超过 ${fmtSize(HL_MAX)}，已自动关闭高亮`
+        : (S.hlOn ? '关闭语法高亮' : '开启语法高亮');
+  }
+
   function renderAll({ forceGutter = true } = {}) {
     renderHead();
     renderGutter(forceGutter);
+    renderHighlight();
     renderMeta();
     renderCursor();
     syncSaveBtn();
+    syncHlBtn();
   }
 
   function showConflict(e) {
-    const when = fmtTime(e.extra?.currentMtime);
-    el('ed-conflict-text').textContent = `远端文件在 ${when} 被修改过（可能是在终端里改的）。直接用当前内容保存会覆盖那次修改。`;
+    const text = el('ed-conflict-text');
+    if (e.code === 'SFTP_EXISTS' || S.isNew) {
+      // 新建撞名：没有"重新加载"可言，只有覆盖或改名
+      text.textContent = `「${S.name}」已经存在（可能刚被别人创建）。覆盖会清空它的内容。`;
+      el('ed-reload2').hidden = true;
+    } else {
+      text.textContent = `远端文件在 ${fmtTime(e.extra?.currentMtime)} 被修改过（可能是在终端里改的）。直接用当前内容保存会覆盖那次修改。`;
+      el('ed-reload2').hidden = false;
+    }
     el('ed-conflict').hidden = false;
   }
 
@@ -197,6 +267,9 @@ window.FileEditor = (() => {
     S.meta = j;
     S.dirty = false;
     S.lines = 0;
+    S.isNew = false;
+    S.dir = null;
+    S.lang = window.Highlight?.langFor?.(j.path) || 'plain';
 
     el('ed-text').value = j.text;
     el('ed-text').scrollTop = 0;
@@ -238,6 +311,79 @@ window.FileEditor = (() => {
     }
   }
 
+  /* ── 新建文件 ─────────────────────────────
+   * 先打开一个空编辑器，Ctrl+S 才真正落盘。这样用户建完又反悔时，远端不会
+   * 留下一个 0 字节的垃圾文件——"点了取消却多了个空文件"是最招人烦的交互。
+   */
+
+  function askNewFile(dir) {
+    if (!sessionId()) {
+      toast('未连接会话，无法新建文件');
+      return;
+    }
+    S.dir = dir || '/';
+    el('nf-dir').textContent = S.dir;
+    el('nf-name').value = '';
+    el('nf-err').textContent = '';
+    el('newfile-modal').hidden = false;
+    setTimeout(() => el('nf-name').focus(), 20);
+  }
+
+  function closeNewFileModal() {
+    el('newfile-modal').hidden = true;
+    el('nf-err').textContent = '';
+  }
+
+  function submitNewFile() {
+    const err = el('nf-err');
+    const name = el('nf-name').value.trim();
+    if (!name) {
+      err.textContent = '请输入文件名';
+      return;
+    }
+    if (name.includes('/')) {
+      err.textContent = '文件名里不能包含 “/”，目录请用上方面包屑切换';
+      return;
+    }
+    if (name === '.' || name === '..') {
+      err.textContent = `“${name}” 不是合法的文件名`;
+      return;
+    }
+    const dir = S.dir || '/';
+    closeNewFileModal();
+    openBlank(dir, name);
+  }
+
+  function openBlank(dir, name) {
+    const d = dir === '/' ? '' : dir.replace(/\/+$/, '');
+    S.open = true;
+    S.isNew = true;
+    S.dir = dir;
+    S.path = `${d}/${name}`;
+    S.name = name;
+    S.text = '';
+    S.base = null;
+    S.meta = {
+      encoding: 'utf8', encodingLabel: 'UTF-8', eol: 'lf', bom: false,
+      size: 0, mtime: null, mode: '644',
+    };
+    S.dirty = false;
+    S.lines = 0;
+    S.lang = window.Highlight?.langFor?.(name) || 'plain';
+
+    const ta = el('ed-text');
+    ta.value = '';
+    ta.scrollTop = 0;
+    ta.scrollLeft = 0;
+    el('editor-modal').hidden = false;
+    hideConflict();
+    renderAll();
+    setMsg('新文件：按 Ctrl+S 保存后才会写进远端', 'warn');
+    ta.focus();
+    ta.setSelectionRange(0, 0);
+    renderCursor();
+  }
+
   function downloadNative(entry) {
     const url = `${BASE}api/sftp/download?sessionId=${enc(sessionId())}&path=${enc(entry.path)}`;
     const a = document.createElement('a');
@@ -256,40 +402,67 @@ window.FileEditor = (() => {
     if (!S.open || S.saving) return;
     const ta = el('ed-text');
     const value = ta.value;
-    if (!force && value === S.text) {
+    // 新文件即使一个字符都没改也算"有内容要写"——否则建不出空文件
+    if (!force && !S.isNew && value === S.text) {
       setMsg('没有需要保存的修改');
       return;
     }
+    const wasNew = S.isNew;
     S.saving = true;
     syncSaveBtn();
-    setMsg(force ? '正在覆盖远端文件…' : '正在保存…');
+    setMsg(wasNew ? (force ? '正在覆盖同名文件…' : '正在创建…') : (force ? '正在覆盖远端文件…' : '正在保存…'));
     try {
-      const r = await postJson('write-text', {
-        sessionId: sessionId(),
-        path: S.path,
-        text: value,
-        encoding: S.meta?.encoding,
-        bom: S.meta?.bom === true,
-        eol: S.meta?.eol,
-        baseHash: S.base,
-        force,
-      });
+      const r = wasNew
+        ? await postJson('create-text', {
+          sessionId: sessionId(),
+          dir: S.dir,
+          name: S.name,
+          text: value,
+          encoding: S.meta?.encoding,
+          bom: false,
+          eol: S.meta?.eol,
+          force,
+        })
+        : await postJson('write-text', {
+          sessionId: sessionId(),
+          path: S.path,
+          text: value,
+          encoding: S.meta?.encoding,
+          bom: S.meta?.bom === true,
+          eol: S.meta?.eol,
+          baseHash: S.base,
+          force,
+        });
+
+      S.isNew = false;
+      S.dir = null;
+      S.path = r.path;
+      S.name = r.name || baseName(r.path);
+      S.lang = window.Highlight?.langFor?.(r.path) || S.lang;
       S.text = value;
       S.base = r.hash;
-      S.meta = { ...S.meta, size: r.size, mtime: r.mtime, mode: r.mode, hash: r.hash };
+      S.meta = {
+        ...S.meta,
+        size: r.size,
+        mtime: r.mtime,
+        mode: r.mode,
+        hash: r.hash,
+        encoding: r.encoding || S.meta?.encoding,
+        eol: r.eol || S.meta?.eol,
+      };
       S.dirty = false;
       hideConflict();
-      renderGutter();
-      renderMeta();
-      syncSaveBtn();
-      setMsg(`已保存 · ${fmtSize(r.size)} · ${fmtTime(r.mtime)}`, 'ok');
+      renderAll();
+      setMsg(`${wasNew ? '已创建' : '已保存'} · ${fmtSize(r.size)} · ${fmtTime(r.mtime)}`, 'ok');
       window.FilesPanel?.refresh?.();
+      // 新建成功后把光标定位到新文件上，否则用户还得自己在列表里找
+      if (wasNew) setTimeout(() => window.FilesPanel?.reveal?.(r.path), 120);
     } catch (e) {
-      if (e.code === 'SFTP_CONFLICT') {
+      if (e.code === 'SFTP_CONFLICT' || e.code === 'SFTP_EXISTS') {
         showConflict(e);
-        setMsg('保存被拒绝：远端文件已被修改', 'warn');
+        setMsg(e.code === 'SFTP_EXISTS' ? '创建被拒绝：同名文件已存在' : '保存被拒绝：远端文件已被修改', 'warn');
       } else {
-        setMsg(`保存失败：${e.message}`, 'err');
+        setMsg(`${wasNew ? '创建' : '保存'}失败：${e.message}`, 'err');
       }
     } finally {
       S.saving = false;
@@ -299,6 +472,10 @@ window.FileEditor = (() => {
 
   async function reload() {
     if (!S.open) return;
+    if (S.isNew) {
+      setMsg('新文件还没保存，远端没有可重新加载的内容', 'warn');
+      return;
+    }
     if (S.dirty) {
       const ok = await confirmDialog('重新加载', '将从远端重新读取，未保存的修改会丢失。继续？', '丢弃并重载');
       if (!ok) return;
@@ -326,10 +503,15 @@ window.FileEditor = (() => {
     S.meta = null;
     S.dirty = false;
     S.saving = false;
+    S.isNew = false;
+    S.dir = null;
+    S.lang = 'plain';
     hideConflict();
+    closeNewFileModal();
     el('editor-modal').hidden = true;
     el('ed-text').value = '';
     el('ed-nums').textContent = '';
+    el('ed-hl-code').textContent = '';
     setMsg('');
     try {
       document.getElementById('files')?.focus();
@@ -344,6 +526,8 @@ window.FileEditor = (() => {
     renderMeta();
     syncSaveBtn();
     renderCursor();
+    syncHlBtn();
+    scheduleHighlight();
   }
 
   // Tab 插入两个空格。直接改 value 会清空原生撤销栈，所以优先用 insertText。
@@ -374,9 +558,42 @@ window.FileEditor = (() => {
       if (S.path) downloadNative({ path: S.path, name: S.name });
     };
 
+    el('ed-hl-btn').onclick = () => {
+      S.hlOn = !S.hlOn;
+      try { localStorage.setItem(HL_KEY, S.hlOn ? '1' : '0'); } catch { /* 隐私模式下写不了，忽略 */ }
+      renderHighlight();
+      renderMeta();
+      syncHlBtn();
+    };
+
+    el('nf-cancel').onclick = () => closeNewFileModal();
+    el('nf-ok').onclick = () => submitNewFile();
+    el('nf-name').addEventListener('input', () => { el('nf-err').textContent = ''; });
+    el('nf-name').addEventListener('keydown', (ev) => {
+      if (ev.key === 'Enter') {
+        ev.preventDefault();
+        submitNewFile();
+      } else if (ev.key === 'Escape') {
+        ev.preventDefault();
+        // 同编辑器：app.js 在 document 上也监听 Esc，不拦会连带关掉别的弹窗
+        ev.stopPropagation();
+        closeNewFileModal();
+      }
+    });
+    el('newfile-modal').addEventListener('mousedown', (ev) => {
+      if (ev.target === el('newfile-modal')) closeNewFileModal();
+    });
+
     const ta = el('ed-text');
     ta.addEventListener('input', onInput);
     ta.addEventListener('scroll', syncScroll, { passive: true });
+    // 输入法组合期间把文字还给 textarea：着色层里字是透明的，
+    // 不切回来的话中文候选窗对应的那串下划线文字会看不见
+    ta.addEventListener('compositionstart', () => el('ed-code').classList.add('is-composing'));
+    ta.addEventListener('compositionend', () => {
+      el('ed-code').classList.remove('is-composing');
+      renderHighlight();
+    });
     ta.addEventListener('keyup', renderCursor);
     ta.addEventListener('focus', renderCursor);
     ta.addEventListener('click', renderCursor);
@@ -431,6 +648,8 @@ window.FileEditor = (() => {
     close,
     save,
     reload,
+    /** 文件面板「新建文件」调用：dir 是当前目录 */
+    newFile: askNewFile,
     isOpen: () => S.open,
     /** 会话结束时强制关掉，否则保存会对着一个死 sessionId 报 404 */
     onSessionGone() {
@@ -441,6 +660,12 @@ window.FileEditor = (() => {
     },
     get dirty() {
       return S.dirty;
+    },
+    get lang() {
+      return S.lang;
+    },
+    get isNew() {
+      return S.isNew;
     },
   };
 })();

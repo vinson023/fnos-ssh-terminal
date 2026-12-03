@@ -8,8 +8,9 @@
   "scripts": {
     "start": "node backend/server.js",
     "smoke": "node scripts/smoke.mjs",
-    "test": "npm run test:unit && npm run test:sftp && npm run test:ws && npm run test:attach && npm run test:cred && npm run test:id",
+    "test": "npm run test:unit && npm run test:hl && npm run test:sftp && npm run test:ws && npm run test:attach && npm run test:cred && npm run test:id",
     "test:unit": "node scripts/test-proxy.mjs && node scripts/test-session-reclaim.mjs",
+    "test:hl": "node scripts/test-highlight.mjs",
     "test:ws": "node scripts/test-ws-liveness.mjs",
     "test:attach": "node scripts/test-detach-attach.mjs",
     "test:sftp": "node scripts/test-sftp.mjs",

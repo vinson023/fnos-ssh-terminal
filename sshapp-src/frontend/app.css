@@ -526,14 +526,56 @@ button.ghost:hover { background: var(--surface-2); }
   text-align: right; color: #9aa3af;
   will-change: transform;
 }
-#ed-text {
-  flex: 1; min-width: 0;
-  border: 0; outline: none; resize: none;
+/* 着色层与输入层必须共用同一套字体度量：差 0.5px 都会让光标和字错位，
+   而这在长文件里会累积成"越往下越歪"。 */
+.ed-code { position: relative; flex: 1; min-width: 0; overflow: hidden; background: var(--surface); }
+.ed-hl, #ed-text {
+  position: absolute; inset: 0; margin: 0;
   padding: 10px 12px;
   font: 12.5px/20px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
-  color: var(--text); background: var(--surface);
-  tab-size: 2; white-space: pre; overflow: auto;
+  letter-spacing: 0; tab-size: 2; white-space: pre;
 }
+.ed-hl {
+  overflow: hidden; pointer-events: none; z-index: 0;
+  color: var(--text);
+}
+.ed-hl code { display: block; will-change: transform; }
+#ed-text {
+  z-index: 1;
+  border: 0; outline: none; resize: none;
+  color: transparent; caret-color: var(--text);
+  background: transparent;
+  overflow: auto;
+}
+/* 文字是透明的，选区背景色仍然能画在着色层之上，所以看起来是"选中了彩色文本" */
+#ed-text::selection { background: rgba(37, 99, 235, 0.24); }
+
+/* 关掉高亮（文件太大、用户手动关、输入法组合中）时把文字还给 textarea */
+.ed-code.no-hl .ed-hl { display: none; }
+.ed-code.no-hl #ed-text { color: var(--text); }
+.ed-code.is-composing .ed-hl { display: none; }
+.ed-code.is-composing #ed-text { color: var(--text); }
+
+/* 语法着色。浅色主题下对比度都 ≥ 4.5:1，不做花哨的深色配色。 */
+.hl-c { color: #7c8794; font-style: italic; }
+.hl-s { color: #0a7d3e; }
+.hl-k { color: #9d2ea6; }
+.hl-n { color: #b45309; }
+.hl-f { color: #1d4ed8; }
+.hl-b { color: #0e7490; }
+.hl-v { color: #b91c1c; }
+.hl-t { color: #b91c1c; }
+.hl-a { color: #0e7490; }
+.hl-e { color: #7c3aed; }
+.hl-h { color: #1d4ed8; font-weight: 700; }
+.hl-m { color: #6b7280; font-weight: 600; }
+.hl-p { color: inherit; }
+.ed-hl-btn[aria-pressed="false"] { opacity: 0.55; }
+/* 新建文件弹窗：文件名输入框占满整行，路径与提示都比正文小一号 */
+#nf-name { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+#newfile-modal .hint.flat { font-size: 12px; margin: 0 0 10px; }
+#newfile-modal .hint.flat .mono { color: var(--text); background: var(--surface-2); border-radius: 4px; padding: 1px 5px; }
+#nf-err { min-height: 16px; margin: 0 0 4px; font-size: 12px; white-space: normal; }
 .ed-foot {
   flex: none; display: flex; align-items: center; gap: 12px;
   padding: 6px 14px;

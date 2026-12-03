@@ -423,6 +423,114 @@ async function main() {
     });
     check('显式 force 才允许覆盖', forced.status === 200, forced.text.slice(0, 120));
   }
+
+  /* ── 新建文件（M4-05 续）：create-text ── */
+  {
+    const r = await api('POST', '/api/sftp/create-text', {
+      sessionId, dir: '/tmp', name: 'new.conf', text: 'server_name x;\n', encoding: 'utf8', eol: 'lf',
+    });
+    check('新建文件成功并回报 created', r.status === 200 && r.json?.created === true && r.json?.path === '/tmp/new.conf',
+      r.text.slice(0, 140));
+    check('新建文件的 size/hash 与内容一致', r.json?.size === 15 && /^[0-9a-f]{64}$/.test(r.json?.hash || ''),
+      `${r.json?.size} ${r.json?.hash?.slice(0, 8)}`);
+
+    const st = await api('GET', `/api/sftp/stat${q('&path=%2Ftmp%2Fnew.conf')}`);
+    check('新建文件权限是 644（不被 umask 削掉）', st.json?.entry?.mode === '644', st.json?.entry?.mode);
+    const rd = await api('GET', `/api/sftp/read-text${q('&path=%2Ftmp%2Fnew.conf')}`);
+    check('新建后读回内容一致', rd.json?.text === 'server_name x;\n', JSON.stringify(rd.json?.text));
+
+    const dup = await api('POST', '/api/sftp/create-text', {
+      sessionId, dir: '/tmp', name: 'new.conf', text: '覆盖？\n', encoding: 'utf8',
+    });
+    check('同名文件 → 409 SFTP_EXISTS，不静默覆盖', dup.status === 409 && dup.json?.code === 'SFTP_EXISTS',
+      dup.text.slice(0, 140));
+    const after = await api('GET', `/api/sftp/read-text${q('&path=%2Ftmp%2Fnew.conf')}`);
+    check('撞名被拒时原文件一个字节没动', after.json?.text === 'server_name x;\n', JSON.stringify(after.json?.text));
+
+    // 覆盖时沿用原权限：先改成 600，再 force 建同名
+    await api('POST', '/api/sftp/chmod', { sessionId, path: '/tmp/new.conf', mode: '600' });
+    const forced = await api('POST', '/api/sftp/create-text', {
+      sessionId, dir: '/tmp', name: 'new.conf', text: 'forced\n', encoding: 'utf8', force: true,
+    });
+    check('force=true 才覆盖，且回报 created=false', forced.status === 200 && forced.json?.created === false,
+      forced.text.slice(0, 140));
+    const st2 = await api('GET', `/api/sftp/stat${q('&path=%2Ftmp%2Fnew.conf')}`);
+    check('覆盖时沿用原文件的 600 权限', st2.json?.entry?.mode === '600', st2.json?.entry?.mode);
+
+    const empty = await api('POST', '/api/sftp/create-text', {
+      sessionId, dir: '/tmp', name: 'empty.txt', text: '', encoding: 'utf8',
+    });
+    check('能建 0 字节的空文件', empty.status === 200 && empty.json?.size === 0, empty.text.slice(0, 120));
+  }
+  {
+    const bad = [
+      ['空文件名', ''],
+      ['只有空格', '   '],
+      ['带斜杠', 'a/b'],
+      ['上级目录', '..'],
+      ['当前目录', '.'],
+      ['控制字符', 'a\u0001b'],
+      ['超过 255 字节', 'x'.repeat(300)],
+    ];
+    for (const [label, name] of bad) {
+      const r = await api('POST', '/api/sftp/create-text', { sessionId, dir: '/tmp', name, text: '', encoding: 'utf8' });
+      check(`非法文件名被拒（${label}）`, r.status === 400 && r.json?.code === 'BAD_REQUEST',
+        `${r.status} ${r.text.slice(0, 80)}`);
+    }
+
+    const noDir = await api('POST', '/api/sftp/create-text', {
+      sessionId, dir: '/tmp/nope', name: 'a.txt', text: '', encoding: 'utf8',
+    });
+    check('目录不存在 → 404（不能假装成功）', noDir.status === 404, noDir.text.slice(0, 120));
+
+    const notDir = await api('POST', '/api/sftp/create-text', {
+      sessionId, dir: '/tmp/new.conf', name: 'a.txt', text: '', encoding: 'utf8',
+    });
+    check('dir 指向普通文件 → 400 SFTP_NOT_A_DIR', notDir.status === 400 && notDir.json?.code === 'SFTP_NOT_A_DIR',
+      notDir.text.slice(0, 120));
+
+    await api('POST', '/api/sftp/mkdir', { sessionId, path: '/tmp/adir' });
+    const clashDir = await api('POST', '/api/sftp/create-text', {
+      sessionId, dir: '/tmp', name: 'adir', text: '', encoding: 'utf8',
+    });
+    check('同名的是目录 → 409（不是 500）', clashDir.status === 409 && clashDir.json?.code === 'SFTP_EXISTS',
+      clashDir.text.slice(0, 120));
+
+    const tooBig = await api('POST', '/api/sftp/create-text', {
+      sessionId, dir: '/tmp', name: 'huge.txt', text: 'x'.repeat(70000), encoding: 'utf8',
+    });
+    check('超过编辑器上限 → 413（测试环境上限 64KB）', tooBig.status === 413 && tooBig.json?.code === 'SFTP_TOO_LARGE',
+      tooBig.text.slice(0, 120));
+  }
+  {
+    // GB18030 新建：写进去的必须是 GB18030 字节，不能悄悄转成 UTF-8
+    const r = await api('POST', '/api/sftp/create-text', {
+      sessionId, dir: '/tmp', name: 'gbk-new.ini', text: '名称=测试\n', encoding: 'gb18030', eol: 'lf',
+    });
+    check('可以指定 GB18030 新建', r.status === 200, r.text.slice(0, 120));
+    const dl = await fetch(`${BASE}/api/sftp/download${q('&path=%2Ftmp%2Fgbk-new.ini')}`);
+    const buf = Buffer.from(await dl.arrayBuffer());
+    check('落盘字节确实是 GB18030（不是 UTF-8）', buf.equals(iconv.encode('名称=测试\n', 'gb18030')),
+      `${buf.length}B`);
+
+    // 覆盖同名符号链接：写到目标，链接本身不能变成普通文件
+    fsdb.write('/tmp/target2.txt', 'old\n');
+    fsdb.put('/tmp/link2.txt', {
+      type: 'link', mode: 0o120777, uid: 0, gid: 0, mtime: Math.floor(Date.now() / 1000),
+      target: '/tmp/target2.txt',
+    });
+    const lw = await api('POST', '/api/sftp/create-text', {
+      sessionId, dir: '/tmp', name: 'link2.txt', text: 'via create\n', encoding: 'utf8', force: true,
+    });
+    check('覆盖同名链接时写到目标文件', lw.status === 200, lw.text.slice(0, 120));
+    const linkNode = fsdb.root.children.get('tmp').children.get('link2.txt');
+    check('链接仍然是链接', linkNode?.type === 'link', linkNode?.type);
+    check('目标是新内容', fsdb.root.children.get('tmp').children.get('target2.txt').content.toString('utf8') === 'via create\n');
+
+    const ls = await api('GET', `/api/sftp/list${q('&path=%2Ftmp')}`);
+    check('新建/覆盖都不留 .sshapp-*.tmp', !(ls.json?.entries || []).some((e) => /\.sshapp-.*\.tmp$/.test(e.name)),
+      (ls.json?.entries || []).map((e) => e.name).join(','));
+  }
   {
     // 通过符号链接保存：写入的是目标文件，链接本身必须保持是链接，
     // 否则 /etc/nginx/sites-enabled/* 这种"配置即链接"的目录会被一次保存毁掉

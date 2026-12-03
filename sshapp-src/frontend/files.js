@@ -417,6 +417,7 @@ window.FilesPanel = (() => {
     el('f-remove').disabled = !hasSel;
     el('f-edit').disabled = !hasSel || S.sel.type === 'dir';
     el('f-upload-btn').classList.toggle('is-busy', S.busy);
+    el('f-newfile').disabled = !S.sessionId || !S.path;
 
     const s = el('f-selinfo');
     if (!hasSel) {
@@ -450,6 +451,19 @@ window.FilesPanel = (() => {
       if (window.FileEditor) await window.FileEditor.open(e);
       else download(e);
     }
+  }
+
+  /** 新建文件：打开编辑器里的"新建"弹窗，保存时才真正落盘 */
+  function newFile() {
+    if (!S.path) {
+      setStatus('先打开一个目录');
+      return;
+    }
+    if (!window.FileEditor?.newFile) {
+      setStatus('编辑器未加载');
+      return;
+    }
+    window.FileEditor.newFile(S.path);
   }
 
   async function mkdir() {
@@ -730,6 +744,7 @@ window.FilesPanel = (() => {
     el('f-up').onclick = () => S.path && loadDir(parentOf(S.path));
     el('f-refresh').onclick = () => refresh();
     el('f-mkdir').onclick = () => mkdir();
+    el('f-newfile').onclick = () => newFile();
     el('f-download').onclick = () => download(S.sel);
     el('f-edit').onclick = () => openEntry(S.sel);
     el('f-rename').onclick = () => rename();
@@ -827,6 +842,17 @@ window.FilesPanel = (() => {
     },
     setStatus,
     download,
+    /** 编辑器新建/保存后，把那一行选中，省得用户再找一遍 */
+    reveal(path) {
+      const e = S.entries.find((x) => x.path === path);
+      if (!e) return false;
+      S.sel = e;
+      renderRows();
+      renderActions();
+      const row = document.querySelector(`#f-rows tr[data-path="${CSS.escape(path)}"]`);
+      if (row) row.scrollIntoView({ block: 'nearest' });
+      return true;
+    },
     /** 会话结束后清空面板，避免对着一个死 sessionId 一直报 404 */
     onSessionGone() {
       if (!S.sessionId) return;

@@ -5,7 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
 <title>SSH 终端</title>
 <link rel="stylesheet" href="./vendor/xterm.css" />
-<link rel="stylesheet" href="./app.css?v=0.2.1" />
+<link rel="stylesheet" href="./app.css?v=0.2.2" />
 </head>
 <body>
 <div class="app" id="app">
@@ -100,6 +100,7 @@
           <input type="file" id="f-file" multiple hidden />
         </label>
         <button class="ghost sm" id="f-mkdir">新建文件夹</button>
+        <button class="ghost sm" id="f-newfile">新建文件</button>
         <button class="ghost sm" id="f-download" disabled>下载</button>
         <button class="ghost sm" id="f-edit" disabled>编辑</button>
         <button class="ghost sm" id="f-rename" disabled>重命名</button>
@@ -371,6 +372,7 @@
       <h2 id="ed-name">文件</h2>
       <span class="ed-path mono" id="ed-path"></span>
       <span class="spacer"></span>
+      <button class="ghost sm" id="ed-hl-btn" aria-pressed="true" title="语法高亮开关">高亮</button>
       <button class="ghost sm" id="ed-download" title="下载到本地">下载</button>
       <button class="ghost sm" id="ed-reload" title="从远端重新读取">重新加载</button>
       <button class="primary sm" id="ed-save" disabled>保存</button>
@@ -386,7 +388,12 @@
 
     <div class="ed-body">
       <div class="ed-gutter" id="ed-gutter"><pre id="ed-nums"></pre></div>
-      <textarea id="ed-text" spellcheck="false" autocomplete="off" autocapitalize="off" wrap="off"></textarea>
+      <div class="ed-code" id="ed-code">
+        <!-- 着色层：与 textarea 同一个字体/行高/内边距，只负责显示颜色。
+             文字本身仍在 textarea 里（透明前景），撤销栈、输入法、选区全部原生。 -->
+        <pre class="ed-hl" id="ed-hl" aria-hidden="true"><code id="ed-hl-code"></code></pre>
+        <textarea id="ed-text" spellcheck="false" autocomplete="off" autocapitalize="off" wrap="off"></textarea>
+      </div>
     </div>
 
     <div class="ed-foot">
@@ -394,6 +401,26 @@
       <span class="spacer"></span>
       <span class="dim mono" id="ed-cursor">行 1，列 1</span>
       <span class="dim small" id="ed-meta"></span>
+    </div>
+  </div>
+</div>
+
+<!-- 新建文件：只用 DOM 弹窗，不用 window.prompt。
+     prompt 是同步阻塞的，无头 Chrome 里没有处理 Page.javascriptDialogOpening 就会把
+     整个验证脚本挂死；而且 prompt 没法显示"在哪个目录下创建"这种上下文。 -->
+<div class="modal modal-top" id="newfile-modal" hidden>
+  <div class="modal-card small">
+    <h2>新建文件</h2>
+    <p class="hint flat">位置 <span class="mono" id="nf-dir">/</span></p>
+    <div class="form-row">
+      <span class="row-label">文件名</span>
+      <input id="nf-name" placeholder="例如 nginx.conf" autocomplete="off" spellcheck="false" />
+    </div>
+    <p class="ed-msg is-err" id="nf-err"></p>
+    <p class="hint flat nf-hint">创建后直接进入编辑器，按 Ctrl+S 保存才真正写到远端。</p>
+    <div class="modal-actions">
+      <button type="button" class="ghost" id="nf-cancel">取消</button>
+      <button type="button" class="primary" id="nf-ok">创建并编辑</button>
     </div>
   </div>
 </div>
@@ -460,7 +487,8 @@
 <script src="./vendor/xterm.js"></script>
 <script src="./vendor/addon-fit.js"></script>
 <script src="./app.js?v=0.2.0"></script>
-<script src="./editor.js?v=0.2.1"></script>
-<script src="./files.js?v=0.2.1"></script>
+<script src="./highlight.js?v=0.2.2"></script>
+<script src="./editor.js?v=0.2.2"></script>
+<script src="./files.js?v=0.2.2"></script>
 </body>
 </html>

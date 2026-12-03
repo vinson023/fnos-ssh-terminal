@@ -192,6 +192,40 @@ async function main() {
     const bin = await req('GET', `/api/sftp/read-text${q(`&path=${encodeURIComponent(binPath)}`)}`);
     check('二进制文件 → 415 SFTP_BINARY', bin.status === 415 && bin.json?.code === 'SFTP_BINARY', bin.text.slice(0, 100));
 
+    // ── 新建文件（create-text）：真机上验证权限与"不覆盖"语义 ──
+    const newName = '新建-真机.conf';
+    const newPath = `${DIR}/${newName}`;
+    const cr = await req('POST', '/api/sftp/create-text', JSON.stringify({
+      sessionId: sid, dir: DIR, name: newName, text: 'server_name real;\n', encoding: 'utf8', eol: 'lf',
+    }), JSONH);
+    check('create-text 新建成功', cr.status === 200 && cr.json?.created === true, cr.text.slice(0, 120));
+    const nst = await req('GET', `/api/sftp/stat${q(`&path=${encodeURIComponent(newPath)}`)}`);
+    check('新建文件权限 644', nst.json?.entry?.mode === '644', nst.json?.entry?.mode);
+    const nrd = await req('GET', `/api/sftp/download${q(`&path=${encodeURIComponent(newPath)}`)}`);
+    check('新建文件内容正确', nrd.buf?.toString('utf8') === 'server_name real;\n', JSON.stringify(nrd.buf?.toString('utf8')));
+
+    const dupCreate = await req('POST', '/api/sftp/create-text', JSON.stringify({
+      sessionId: sid, dir: DIR, name: newName, text: '覆盖？\n', encoding: 'utf8',
+    }), JSONH);
+    check('同名再建 → 409 不覆盖', dupCreate.status === 409 && dupCreate.json?.code === 'SFTP_EXISTS', dupCreate.text.slice(0, 100));
+    const stillOld = await req('GET', `/api/sftp/download${q(`&path=${encodeURIComponent(newPath)}`)}`);
+    check('撞名被拒时原内容没动', stillOld.buf?.toString('utf8') === 'server_name real;\n');
+
+    const forcedCreate = await req('POST', '/api/sftp/create-text', JSON.stringify({
+      sessionId: sid, dir: DIR, name: newName, text: 'forced create\n', encoding: 'utf8', force: true,
+    }), JSONH);
+    check('force 才能覆盖同名文件', forcedCreate.status === 200 && forcedCreate.json?.created === false, forcedCreate.text.slice(0, 100));
+
+    const badName = await req('POST', '/api/sftp/create-text', JSON.stringify({
+      sessionId: sid, dir: DIR, name: '../escape.txt', text: 'x', encoding: 'utf8',
+    }), JSONH);
+    check('文件名带 / 被拒（400）', badName.status === 400 && badName.json?.code === 'BAD_REQUEST', badName.text.slice(0, 100));
+
+    const noDir = await req('POST', '/api/sftp/create-text', JSON.stringify({
+      sessionId: sid, dir: `${DIR}/nope`, name: 'a.txt', text: '', encoding: 'utf8',
+    }), JSONH);
+    check('目录不存在 → 404', noDir.status === 404, noDir.text.slice(0, 100));
+
     // 原子写不能留临时文件
     const lsDir = await req('GET', `/api/sftp/list${q(`&path=${encodeURIComponent(DIR)}`)}`);
     check('没有残留 .sshapp-*.tmp', !(lsDir.json?.entries || []).some((e) => /\.sshapp-.*\.tmp$/.test(e.name)),

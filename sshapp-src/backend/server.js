@@ -24,7 +24,7 @@ import { collect as collectMonitor } from './lib/monitor.js';
 import { reapSessions } from './lib/reaper.js';
 import { describeSessions } from './lib/sessionview.js';
 import { SftpService } from './lib/sftp.js';
-import { MAX_EDIT_BYTES, readTextFile, writeTextFile } from './lib/editor.js';
+import { MAX_EDIT_BYTES, createTextFile, readTextFile, writeTextFile } from './lib/editor.js';
 
 const PROTO = 'sshapp.v1';
 const log = (...a) => console.log(new Date().toISOString(), ...a);
@@ -204,7 +204,12 @@ const app = express();
 // 必须挂在全局 parser 之前：express.json 解析过一次后会打 _body 标记，
 // 后面的 parser 直接跳过——挂在路由上等于没生效，用户只会收到 413。
 app.use(
-  ['/api/sftp/write-text', '/app/sshapp/api/sftp/write-text'],
+  [
+    '/api/sftp/write-text',
+    '/app/sshapp/api/sftp/write-text',
+    '/api/sftp/create-text',
+    '/app/sshapp/api/sftp/create-text',
+  ],
   express.json({ limit: Math.ceil((MAX_EDIT_BYTES * 2.2) / 1024) + 'kb' })
 );
 app.use(express.json({ limit: '256kb' }));
@@ -406,6 +411,7 @@ const SFTP_HTTP = {
   SFTP_PATH_INVALID: 400,
   SFTP_BAD_CURSOR: 400,
   SFTP_IS_DIR: 400,
+  SFTP_NOT_A_DIR: 400,
   SFTP_NOT_FOUND: 404,
   SESSION_NOT_FOUND: 404,
   SFTP_PERMISSION_DENIED: 403,
@@ -589,6 +595,37 @@ app.post(['/api/sftp/write-text', '/app/sshapp/api/sftp/write-text'], ah(async (
     mode: r.mode,
     encoding: r.encoding,
     forced: b.force === true,
+  });
+  res.json(r);
+}));
+
+/* ── 新建文件（M4-05 续）：编辑器里「新建」走这个入口 ──
+ *
+ * 和 write-text 分开是因为语义不同：保存是"覆盖我读到的那个版本"（必须带
+ * baseHash），新建是"这个名字还不存在"。混在一起之后 force 会同时表示
+ * "覆盖别人的修改"和"覆盖别人刚建的文件"，冲突提示就没法写清楚了。
+ */
+app.post(['/api/sftp/create-text', '/app/sshapp/api/sftp/create-text'], ah(async (req, res) => {
+  const ctx = ctxFor(req.uid);
+  const b = req.body || {};
+  const { svc } = await sftpOf(ctx, b.sessionId);
+  const r = await createTextFile(svc, b.dir, b.name, {
+    text: b.text,
+    encoding: b.encoding,
+    bom: b.bom === true,
+    eol: b.eol,
+    mode: b.mode,
+    force: b.force === true,
+    maxBytes: MAX_EDIT_BYTES,
+  });
+  await audit(ctx, {
+    event: 'sftp_edit_create',
+    sessionId: b.sessionId,
+    path: r.path,
+    size: r.size,
+    mode: r.mode,
+    encoding: r.encoding,
+    overwritten: b.force === true && !r.created,
   });
   res.json(r);
 }));
