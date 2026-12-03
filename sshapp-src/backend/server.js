@@ -20,6 +20,7 @@ import { openTransport } from './lib/netproxy.js';
 import { startTunnels, stopTunnels } from './lib/tunnels.js';
 import { collect as collectMonitor } from './lib/monitor.js';
 import { reapSessions } from './lib/reaper.js';
+import { describeSessions } from './lib/sessionview.js';
 
 const PROTO = 'sshapp.v1';
 const log = (...a) => console.log(new Date().toISOString(), ...a);
@@ -348,13 +349,38 @@ app.delete(['/api/hosts/:id', '/app/sshapp/api/hosts/:id'], async (req, res) => 
   res.json({ ok: true });
 });
 
-app.get(['/api/sessions', '/app/sshapp/api/sessions'], (req, res) => {
+/**
+ * 会话列表。detach/attach 的入口——用户关掉页面后，这里的条目就是他
+ * 重新回到现场的唯一线索，所以必须自解释：哪台机器、谁在看、还剩多久回收。
+ */
+app.get(['/api/sessions', '/app/sshapp/api/sessions'], async (req, res) => {
   const ctx = ctxFor(req.uid);
+  const db = await readJson(ctx.files.hosts, { version: 1, hosts: [] }).catch(() => ({ hosts: [] }));
+  const ttlMs = detachedTtlMs();
   res.json({
-    sessions: [...ctx.sessions.values()].map((s) => ({
-      id: s.id, hostId: s.hostId, createdAt: s.createdAt, attached: !!s.view,
-    })),
+    sessions: describeSessions(ctx.sessions, db.hosts, { ttlMs }),
+    ttlMin: Math.round(ttlMs / 60000),
   });
+});
+
+// 强制断开并销毁会话（回收器之外的手动出口）
+app.delete(['/api/sessions/:id', '/app/sshapp/api/sessions/:id'], (req, res) => {
+  const ctx = ctxFor(req.uid);
+  const s = ctx.sessions.get(req.params.id);
+  if (!s) return res.status(404).json({ code: 'SESSION_NOT_FOUND', message: '会话不存在或已结束' });
+  s.close();
+  res.json({ ok: true });
+});
+
+// 主动解绑视图，会话继续在 NAS 上跑（页面收起、换窗口时用）
+app.post(['/api/sessions/:id/detach', '/app/sshapp/api/sessions/:id/detach'], (req, res) => {
+  const ctx = ctxFor(req.uid);
+  const s = ctx.sessions.get(req.params.id);
+  if (!s) return res.status(404).json({ code: 'SESSION_NOT_FOUND', message: '会话不存在或已结束' });
+  const view = s.view;
+  releaseView(s);
+  if (view) send(view, 'detached', { sessionId: s.id, reason: 'api-detach', persisted: !s.closed });
+  res.json({ ok: true, persisted: !s.closed });
 });
 
 // 静态资源：同时支持根路径与网关前缀
@@ -500,8 +526,10 @@ wss.on('connection', (ws) => {
         case 'auth': {
           authed = true;
           clearTimeout(authTimer);
-          if (d.sessionId) await doAttach(ws, ctx, d.sessionId, d);
-          else send(ws, 'ready', { sessionId: null });
+          if (d.sessionId) {
+            const ok = await doAttach(ws, ctx, d.sessionId, d);
+            if (!ok) send(ws, 'ready', { sessionId: null });
+          } else send(ws, 'ready', { sessionId: null });
           break;
         }
         case 'open': {
@@ -826,11 +854,23 @@ async function doOpen(ws, ctx, d) {
   }
 }
 
+/**
+ * 绑定视图到已有会话。
+ * @returns {boolean} 会话是否还存在——列表可能已经过期，此时用错误帧告知，
+ * 不要把整条 WS 关掉（否则用户只是点了一个过期的条目，正在看的终端也跟着没了）。
+ */
 async function doAttach(ws, ctx, sessionId, d) {
   const s = ctx.sessions.get(sessionId);
-  if (!s) return ws.close(4404, 'session not found');
+  if (!s) {
+    send(ws, 'error', {
+      sessionId,
+      code: 'SESSION_NOT_FOUND',
+      message: '会话已结束或已被回收，请重新连接主机',
+    });
+    return false;
+  }
   if (RUNTIME.session.singleAttach && s.view && s.view !== ws) {
-    send(s.view, 'detached', { sessionId, reason: 'superseded' });
+    send(s.view, 'detached', { sessionId, reason: 'superseded', persisted: true });
     try {
       s.view.close(4409, 'superseded');
     } catch {
@@ -839,9 +879,10 @@ async function doAttach(ws, ctx, sessionId, d) {
   }
   s.view = ws;
   s.detachedAt = null;
+  s.resume();
   // 重新接管的窗口可能更窄/更宽，按新视图的尺寸立即对齐一次
-  const cols = Number(d.cols) || 120;
-  const rows = Number(d.rows) || 32;
+  const cols = Number(d.cols) || s.cols || 120;
+  const rows = Number(d.rows) || s.rows || 32;
   s.resize(cols, rows);
   send(ws, 'attached', {
     sessionId,
@@ -850,6 +891,7 @@ async function doAttach(ws, ctx, sessionId, d) {
     cols,
     rows,
   });
+  return true;
 }
 
 /* ───────────────────────── 启动 ───────────────────────── */

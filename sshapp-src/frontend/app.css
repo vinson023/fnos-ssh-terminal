@@ -158,6 +158,20 @@ html, body {
 .host-edit:focus-visible { opacity: 1; }
 .host-edit:hover { color: var(--text); background: var(--surface); border-color: var(--border); }
 
+/* 会话列表：状态徽标与主机列表共用 .host-item 布局 */
+.sess-badge {
+  display: inline-block; margin-left: 6px; padding: 0 5px;
+  font-size: 10px; line-height: 15px; vertical-align: 1px;
+  color: var(--text-dim); background: var(--surface-2);
+  border: 1px solid var(--border); border-radius: 999px;
+}
+.sess-badge.live { color: #fff; background: var(--ok); border-color: transparent; }
+/* 状态行：窄侧栏下单独一行，避免「还可续接 xx 分钟」被省略号吃掉 */
+.sess-status {
+  display: block; font-size: 10px; line-height: 14px; color: var(--text-dim);
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+
 /* 列表底部操作区 */
 .sessions-foot {
   flex: none;

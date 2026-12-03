@@ -169,6 +169,8 @@ export async function openShell(opts) {
     hostKey: captured?.fp || null,
     encoding,
     replayCap: replayCap ?? undefined,
+    cols,
+    rows,
   });
 }
 
@@ -187,12 +189,14 @@ export function translateAuthError(e) {  const msg = String(e?.message || e);
 }
 
 export class Session {
-  constructor({ id, client, stream, hostKey, encoding = '', replayCap = 64 * 1024 }) {
+  constructor({ id, client, stream, hostKey, encoding = '', replayCap = 64 * 1024, cols = 120, rows = 32 }) {
     this.id = id;
     this.client = client;
     this.stream = stream;
     this.hostKey = hostKey;
     this.encoding = encoding || '';
+    this.cols = cols;
+    this.rows = rows;
     this.createdAt = Date.now();
     this.lastActive = Date.now();
     this.closed = false;
@@ -304,6 +308,8 @@ export class Session {
 
   resize(cols, rows) {
     if (this.closed) return;
+    this.cols = cols;
+    this.rows = rows;
     try {
       this.stream.setWindow(rows, cols, 0, 0);
     } catch {

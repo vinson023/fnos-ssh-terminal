@@ -12,6 +12,7 @@
 import { EventEmitter } from 'node:events';
 import { reapSessions } from '../backend/lib/reaper.js';
 import { Session } from '../backend/lib/sshsession.js';
+import { describeSession, describeSessions } from '../backend/lib/sessionview.js';
 
 const results = [];
 function check(name, cond, extra = '') {
@@ -156,6 +157,62 @@ console.log('\n流控');
   s.close();
   s.pause();
   check('已关闭的会话暂停无效', stream.pauseCount === 0);
+}
+
+/* ── 4. 会话列表视图模型（M2-05） ───────────── */
+
+console.log('\n会话列表视图');
+{
+  const now = 10_000_000;
+  const ttlMs = 30 * 60_000;
+  const host = { id: 'h1', name: '生产机', host: '192.168.1.9', port: 2222, username: 'deploy' };
+
+  const attached = describeSession(
+    { id: 's1', hostId: 'h1', view: {}, createdAt: now - 120_000, lastActive: now, detachedAt: now - 60_000, cols: 100, rows: 30 },
+    host,
+    { now, ttlMs }
+  );
+  check('attached 状态正确', attached.state === 'attached' && attached.attached === true);
+  check('attached 不给回收倒计时', attached.expiresInSec === null);
+  check('attached 的 idle 为 0', attached.idleSec === 0);
+  check('带上主机展示信息', attached.hostName === '生产机' && attached.port === 2222 && attached.username === 'deploy');
+  check('保留终端尺寸', attached.cols === 100 && attached.rows === 30);
+  check('createdAt 序列化为 ISO', /^\d{4}-\d{2}-\d{2}T/.test(attached.createdAt), attached.createdAt);
+
+  const detached = describeSession(
+    { id: 's2', hostId: 'h1', view: null, createdAt: now - 200_000, lastActive: now - 30_000, detachedAt: now - 60_000 },
+    host,
+    { now, ttlMs }
+  );
+  check('detached 状态正确', detached.state === 'detached' && detached.attached === false);
+  check('空闲时长按 detachedAt 计算', detached.idleSec === 60, `idle=${detached.idleSec}`);
+  check('倒计时=TTL-空闲', detached.expiresInSec === 1740, `left=${detached.expiresInSec}`);
+
+  const expired = describeSession(
+    { id: 's3', hostId: 'h1', view: null, createdAt: now - 999_999, detachedAt: now - 1_900_000 },
+    host,
+    { now, ttlMs }
+  );
+  check('已超时的会话倒计时不为负', expired.expiresInSec === 0, `left=${expired.expiresInSec}`);
+
+  const orphan = describeSession({ id: 's4', hostId: 'gone', view: null, createdAt: now, lastActive: now }, null, { now, ttlMs });
+  check('主机被删除时不崩且给出提示', orphan.hostName === '（主机已删除）' && orphan.host === '');
+  check('主机被删除时端口回落 22', orphan.port === 22);
+
+  const unnamed = describeSession(
+    { id: 's5', hostId: 'h2', view: null, createdAt: now },
+    { id: 'h2', host: '10.0.0.2', port: 22, username: 'root' },
+    { now, ttlMs }
+  );
+  check('无名称时回落到 user@host', unnamed.hostName === 'root@10.0.0.2', unnamed.hostName);
+
+  const list = describeSessions(
+    new Map([['s1', { id: 's1', hostId: 'h1', view: {}, createdAt: now }]]),
+    [host],
+    { now, ttlMs }
+  );
+  check('describeSessions 按 hostId 关联主机', list.length === 1 && list[0].hostName === '生产机');
+  check('describeSessions 容忍空主机表', describeSessions(new Map([['x', { id: 'x', hostId: 'z', view: null, createdAt: now }]]), [], { now, ttlMs })[0].hostName === '（主机已删除）');
 }
 
 const failed = results.filter((r) => !r.ok).length;

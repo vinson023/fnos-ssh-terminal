@@ -16,6 +16,11 @@ const state = {
   retry: 0,
   termOpts: { backspace: '', del: '' },
   monitor: null,
+  // 会话列表（detach/attach 的入口）
+  sessions: [],
+  pendingAttach: null,
+  sessTimer: null,
+  tab: 'hosts',
 };
 
 /* ── 终端 ─────────────────────────────────── */
@@ -113,12 +118,19 @@ function handle(t, d) {
       if (d.sessionId === null) {
         state.authed = true;
         setStatus('', '就绪');
+        // 页面加载时若已点了续接，等连接就绪后再发 attach
+        if (state.pendingAttach) {
+          const id = state.pendingAttach;
+          state.pendingAttach = null;
+          send('attach', { sessionId: id, cols: term.cols, rows: term.rows });
+        }
       } else {
         onSessionReady(d);
       }
       break;
     case 'attached':
       onSessionReady(d, d.replay);
+      loadSessions().catch(() => {});
       break;
     case 'output':
       if (d.sessionId === state.sessionId) term.write(d.data);
@@ -131,11 +143,13 @@ function handle(t, d) {
         $('btn-reconnect').hidden = false;
         $('btn-close').hidden = true;
       }
+      loadSessions().catch(() => {});
       break;
     case 'detached':
       if (d.reason === 'superseded') setStatus('fail', '已被另一处接管');
       else if (d.persisted) setStatus('pending', '已断开（会话保留，可续接）');
       else setStatus('fail', '会话已关闭');
+      loadSessions().catch(() => {});
       break;
     case 'hostKeyVerify':
       showHostKey(d);
@@ -245,14 +259,16 @@ function onTunnelsStarted(list) {
 
 function onSessionReady(d, replay) {
   state.sessionId = d.sessionId;
+  state.pendingAttach = null;
   if (replay) {
     // 回放缓冲有上限，超了就只留最近一段；不提示的话用户会以为中间输出丢了
     if (d.truncated) term.writeln('\x1b[33m[续接] 历史输出超过缓冲上限，仅显示最近一段\x1b[0m');
     term.write(replay);
   }
-  setStatus('ok', '已连接');
+  setStatus('ok', replay ? '已续接' : '已连接');
   $('btn-reconnect').hidden = true;
   $('btn-close').hidden = false;
+  loadSessions().catch(() => {});
   if (state.current) {
     $('m-ip').textContent = state.current.host;
     $('m-host').textContent = state.current.name || state.current.host;
@@ -275,10 +291,13 @@ function onError(d) {
     SSH_CONNECT_FAILED: '无法连接到目标主机',
     EGRESS_DENIED: '目标地址不在允许的出站网段内',
     HOST_NOT_FOUND: '主机不存在',
+    TOO_MANY_SESSIONS: '会话数已达上限，请先结束不用的会话',
+    SESSION_NOT_FOUND: '会话已结束或已被回收',
   };
   const msg = map[d.code] || d.message || d.code;
   setStatus('fail', msg);
   term.writeln(`\r\n\x1b[31m[错误] ${msg}\x1b[0m`);
+  if (d.code === 'SESSION_NOT_FOUND' || d.code === 'TOO_MANY_SESSIONS') loadSessions().catch(() => {});
 }
 
 /* ── 主机密钥确认 ─────────────────────────── */
@@ -350,20 +369,177 @@ function renderHosts() {
 }
 
 function markHost(id, kind) {
-  const el = document.querySelector(`.host-item[data-id="${id}"]`);
+  // 限定在主机列表内：会话列表也用 .host-item 复用样式，不能互相清高亮
+  const el = document.querySelector(`#host-list .host-item[data-id="${id}"]`);
   if (!el) return;
-  document.querySelectorAll('.host-item').forEach((n) => n.classList.remove('is-active'));
+  document.querySelectorAll('#host-list .host-item').forEach((n) => n.classList.remove('is-active'));
   el.classList.add('is-active');
   const dot = el.querySelector('.dot');
   dot.className = 'dot' + (kind ? ' ' + kind : '');
 }
 
-function openHost(hostId, trust) {
-  state.current = state.hosts.find((h) => h.id === hostId) || null;
-  state.termOpts = {
-    backspace: state.current?.backspace || '',
-    del: state.current?.delete || '',
+/* ── 会话列表 + 续接（M2-05） ──────────────── */
+// 会话跑在 NAS 上，浏览器只是个视图。关掉页面不用断开，
+// 只要还在这里列着，点一下就能回到原来的终端现场。
+
+function fmtDur(sec) {
+  const s = Math.max(0, Math.floor(sec));
+  if (s < 60) return `${s} 秒`;
+  if (s < 3600) return `${Math.round(s / 60)} 分钟`;
+  return `${(s / 3600).toFixed(1)} 小时`;
+}
+
+function sessionStatus(s) {
+  if (s.attached) {
+    const age = (Date.now() - Date.parse(s.createdAt)) / 1000;
+    return `已连接 · 运行 ${fmtDur(Number.isFinite(age) ? age : 0)}`;
+  }
+  const left = s.expiresInSec ?? 0;
+  return left > 0
+    ? `已断开 ${fmtDur(s.idleSec)} · 还可续接 ${fmtDur(left)}`
+    : '已断开 · 即将回收';
+}
+
+async function loadSessions() {
+  const r = await fetch(`${BASE}api/sessions`);
+  if (!r.ok) throw new Error(`会话列表 ${r.status}`);
+  const { sessions } = await r.json();
+  state.sessions = sessions || [];
+  renderSessions();
+}
+
+function renderSessions() {
+  const box = $('session-list');
+  box.innerHTML = '';
+  if (state.sessions.length === 0) {
+    const p = document.createElement('p');
+    p.className = 'placeholder';
+    p.textContent = '没有运行中的会话。连接一台主机会话会出现在这里，关掉页面后仍可从这里续接。';
+    box.appendChild(p);
+    return;
+  }
+  for (const s of state.sessions) {
+    const el = document.createElement('div');
+    el.className = 'host-item' + (state.sessionId === s.id ? ' is-active' : '');
+    el.dataset.id = s.id;
+    el.title = `${s.id}\n${s.via ? '经由 ' + s.via : '直连'}`;
+    el.innerHTML = `
+      <span class="dot ${s.attached ? 'ok' : 'pending'}"></span>
+      <span class="host-main">
+        <span class="host-name"></span>
+        <span class="host-addr"></span>
+        <span class="sess-status"></span>
+      </span>
+      <button class="host-edit sess-kill" type="button" title="结束这个会话">✕</button>`;
+
+    const name = el.querySelector('.host-name');
+    name.textContent = s.hostName;
+    const badge = document.createElement('span');
+    const mine = state.sessionId === s.id;
+    badge.className = 'sess-badge' + (s.attached ? ' live' : '');
+    badge.textContent = mine ? '当前' : s.attached ? '在线' : '可续接';
+    name.appendChild(badge);
+
+    // IPv6 字面量含冒号，必须加方括号
+    const addr = s.host && s.host.includes(':') ? `[${s.host}]` : s.host || '';
+    el.querySelector('.host-addr').textContent = `${s.username || ''}@${addr}:${s.port || 22}`;
+    // 状态单独一行：并进地址行的话，窄侧栏下「还可续接 xx 分钟」会被省略号吃掉
+    el.querySelector('.sess-status').textContent = sessionStatus(s);
+
+    el.onclick = () => attachSession(s.id);
+    el.querySelector('.sess-kill').onclick = async (e) => {
+      e.stopPropagation();
+      await endSession(s.id);
+    };
+    box.appendChild(el);
+  }
+}
+
+/** 把主机信息铺到监控条与按键配置上（新建连接与续接共用） */
+function useHost(h) {
+  state.current = h || null;
+  state.termOpts = { backspace: h?.backspace || '', del: h?.delete || '' };
+  $('m-ip').textContent = h?.host || '—';
+  $('m-host').textContent = h ? h.name || h.host : '—';
+  $('m-port').textContent = h ? String(h.port || 22) : '—';
+  $('m-user').textContent = h?.username || '—';
+}
+
+function attachSession(id) {
+  const meta = state.sessions.find((s) => s.id === id);
+  if (!meta) return;
+  const host = state.hosts.find((h) => h.id === meta.hostId) || {
+    id: meta.hostId,
+    name: meta.hostName,
+    host: meta.host,
+    port: meta.port,
+    username: meta.username,
   };
+  useHost(host);
+  if (state.hosts.some((h) => h.id === meta.hostId)) markHost(meta.hostId, 'pending');
+  setStatus('pending', '正在续接会话…');
+  resetMonitor();
+  $('m-arch').textContent = '—';
+  term.reset();
+  doFit();
+
+  if (state.authed && state.ws?.readyState === WebSocket.OPEN) {
+    send('attach', { sessionId: id, cols: term.cols, rows: term.rows });
+    return;
+  }
+  // 还没连上：先记下目标，等 ready 之后再发 attach
+  state.pendingAttach = id;
+  if (state.ws?.readyState === WebSocket.OPEN) send('auth', {});
+  else if (!state.ws || state.ws.readyState === WebSocket.CLOSED || state.ws.readyState === WebSocket.CLOSING) connect();
+  // CONNECTING：onopen 会发 auth，ready 时消费 pendingAttach
+}
+
+async function endSession(id) {
+  try {
+    await fetch(`${BASE}api/sessions/${id}`, { method: 'DELETE' });
+  } catch { /* 网络问题就等下次刷新 */ }
+  if (state.sessionId === id) {
+    state.sessionId = null;
+    $('btn-close').hidden = true;
+    $('btn-reconnect').hidden = false;
+    setStatus('', '会话已结束');
+    resetMonitor();
+  }
+  await loadSessions().catch(() => {});
+}
+
+function startSessTimer() {
+  stopSessTimer();
+  // 只用来更新「还可续接 xx 分钟」，不需要很实时
+  state.sessTimer = setInterval(() => loadSessions().catch(() => {}), 15000);
+}
+
+function stopSessTimer() {
+  if (state.sessTimer) clearInterval(state.sessTimer);
+  state.sessTimer = null;
+}
+
+/* ── 页签切换 ─────────────────────────────── */
+function setTab(name) {
+  state.tab = name;
+  document.querySelectorAll('.seg-btn').forEach((b) => {
+    b.classList.toggle('is-active', b.dataset.tab === name);
+  });
+  const isHosts = name === 'hosts';
+  $('host-list').classList.toggle('hidden', !isHosts);
+  $('session-list').classList.toggle('hidden', isHosts);
+  // 会话页签下「添加主机」没有意义，收起避免误点
+  $('btn-add-host').hidden = !isHosts;
+  if (isHosts) stopSessTimer();
+  else {
+    loadSessions().catch(() => {});
+    startSessTimer();
+  }
+}
+
+function openHost(hostId, trust) {
+  const host = state.hosts.find((h) => h.id === hostId) || null;
+  useHost(host);
   markHost(hostId, 'pending');
   setStatus('pending', '正在连接…');
   resetMonitor();
@@ -778,7 +954,10 @@ $('host-save').onclick = async () => {
   }
 };
 
-$('btn-refresh').onclick = () => loadHosts();
+$('btn-refresh').onclick = () => {
+  if (state.tab === 'sessions') loadSessions().catch(() => {});
+  else loadHosts().catch(() => {});
+};
 
 $('btn-close').onclick = () => {
   if (state.sessionId) send('close', { sessionId: state.sessionId });
@@ -790,13 +969,7 @@ $('btn-reconnect').onclick = () => {
 
 /* ── 页签（会话 / 主机） ──────────────────── */
 document.querySelectorAll('.seg-btn').forEach((btn) => {
-  btn.onclick = () => {
-    document.querySelectorAll('.seg-btn').forEach((b) => b.classList.remove('is-active'));
-    btn.classList.add('is-active');
-    const isHosts = btn.dataset.tab === 'hosts';
-    $('host-list').classList.toggle('hidden', !isHosts);
-    $('session-list').classList.toggle('hidden', isHosts);
-  };
+  btn.onclick = () => setTab(btn.dataset.tab);
 });
 
 /* ── 启动 ─────────────────────────────────── */
@@ -807,3 +980,5 @@ loadHosts().catch((e) => {
   setStatus('fail', '无法加载主机列表');
   console.error(e);
 });
+// 预热会话列表：刷新页面后如果 NAS 上还有会话，切页签就能立刻看到可续接
+loadSessions().catch(() => {});
