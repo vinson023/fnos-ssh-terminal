@@ -630,6 +630,94 @@ button.ghost:hover { background: var(--surface-2); }
   .tn-row:hover .tn-act, .tn-row:focus-within .tn-act { display: flex; position: absolute; right: 6px; background: var(--surface); }
 }
 
+/* 审计查询页（M3-05）：只读表格 + 筛选条。行高比隧道页略矮——这里是"翻记录"，
+   一屏能多看几行比每行留白更重要。 */
+.audit-view {
+  flex: 1; min-height: 0; display: flex; flex-direction: column;
+  --au-cols: 64px minmax(86px, max-content) minmax(110px, 1fr) minmax(74px, max-content);
+}
+.au-bar {
+  flex: none; display: flex; align-items: center; gap: 6px;
+  padding: 5px 8px; border-bottom: 1px solid var(--border);
+}
+.au-bar select, .au-bar input {
+  font: inherit; font-size: 11px; padding: 3px 6px; color: var(--text);
+  border: 1px solid var(--border); border-radius: 5px; background: var(--surface);
+}
+.au-bar input { flex: 0 1 160px; min-width: 64px; }
+.au-bar input:focus { outline: none; border-color: var(--accent); }
+.au-bar button.sm { padding: 3px 8px; font-size: 11px; border-radius: 5px; }
+.au-head, .au-row {
+  display: grid; grid-template-columns: var(--au-cols);
+  gap: 0 10px; align-items: center;
+}
+.au-head {
+  flex: none; padding: 4px 12px; border-bottom: 1px solid var(--border);
+  font-size: 10.5px; color: var(--text-dim); background: var(--surface-2);
+}
+.au-head span:last-child { text-align: right; }
+.au-scroll { flex: 1; min-height: 0; overflow: auto; padding-bottom: 6px; }
+.au-row {
+  padding: 5px 12px; border-bottom: 1px solid var(--border);
+  font-size: 12px; cursor: pointer;
+}
+.au-row:hover, .au-row.is-open { background: var(--surface-2); }
+.au-row.is-sec { background: #fffafa; }
+.au-row.is-sec:hover { background: #fdf1f1; }
+.au-time { color: var(--text-dim); font-size: 11px; font-variant-numeric: tabular-nums; }
+.au-ev { display: flex; align-items: center; gap: 6px; min-width: 0; }
+.au-ev > span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.au-dot { width: 6px; height: 6px; border-radius: 50%; flex: none; background: #c3c7ce; }
+.au-dot.is-session { background: var(--accent); }
+.au-dot.is-file { background: #0d9488; }
+.au-dot.is-tunnel { background: #7c3aed; }
+.au-dot.is-config { background: #64748b; }
+.au-dot.is-sec { background: var(--danger); }
+.au-target {
+  font-size: 11px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.au-res {
+  font-size: 11px; color: var(--text-dim); white-space: nowrap;
+  display: flex; align-items: center; gap: 5px; justify-content: flex-end;
+}
+.au-exit {
+  font-style: normal; font-size: 10px; padding: 0 4px; border-radius: 4px;
+  background: #fdeaea; color: var(--danger);
+}
+/* 日期分组条：日志跨天时没有它，两个 21:05 挨在一起根本分不清是哪天 */
+.au-day {
+  position: sticky; top: 0; z-index: 1;
+  padding: 3px 12px; font-size: 10.5px; color: var(--text-dim);
+  background: var(--surface-2); border-bottom: 1px solid var(--border);
+}
+.au-detail {
+  grid-column: 1 / -1; margin-top: 5px; padding: 6px 8px;
+  border: 1px solid var(--border); border-radius: 5px;
+  background: var(--surface); font-size: 11px;
+}
+.au-kv { display: grid; grid-template-columns: 76px 1fr; gap: 6px; line-height: 1.65; }
+.au-kv b { color: var(--text-dim); font-weight: 500; }
+.au-kv span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.au-more {
+  display: block; margin: 8px auto; padding: 4px 12px; font: inherit; font-size: 11px;
+  border: 1px solid var(--border); border-radius: 6px; cursor: pointer;
+  background: var(--surface); color: var(--text-dim);
+}
+.au-more:hover { color: var(--text); background: var(--surface-2); }
+.au-empty { padding: 18px 12px; line-height: 1.7; }
+.au-foot {
+  flex: none; padding: 3px 10px; border-top: 1px solid var(--border);
+  color: var(--text-dim); font-size: 11px;
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.au-foot .is-err { color: var(--danger); }
+
+@media (max-width: 720px) {
+  .audit-view { --au-cols: 54px minmax(70px, max-content) minmax(80px, 1fr) minmax(60px, max-content); }
+  .au-head, .au-row { gap: 0 6px; padding-left: 6px; padding-right: 6px; }
+  .au-bar input { flex: 1 1 60px; }
+}
+
 .files-foot {
   flex: none; padding: 3px 10px; border-top: 1px solid var(--border);
   color: var(--text-dim); font-size: 11px;

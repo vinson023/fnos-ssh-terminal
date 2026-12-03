@@ -394,7 +394,7 @@ window.TransferQueue = (() => {
     });
   }
 
-  const VIEWS = ['files', 'transfers', 'tunnels'];
+  const VIEWS = ['files', 'transfers', 'tunnels', 'audit'];
 
   function setView(name) {
     view = VIEWS.includes(name) ? name : 'files';
@@ -404,14 +404,17 @@ window.TransferQueue = (() => {
     const files = el('files');
     const tx = el('transfers-view');
     const tn = el('tunnels-view');
+    const au = el('audit-view');
     const foot = document.querySelector('.files-foot');
     if (files) files.hidden = view !== 'files';
     if (tx) tx.hidden = view !== 'transfers';
     if (tn) tn.hidden = view !== 'tunnels';
+    if (au) au.hidden = view !== 'audit';
     // 底部那行是文件面板的计数，切到别的页签还挂着会让人以为隧道只有 2 条
     if (foot) foot.hidden = view !== 'files';
     // 隧道页的轮询只在看得见时跑：切走就该停，否则后台每秒钟白打一次接口
     window.TunnelsPanel?.setVisible(view === 'tunnels');
+    window.AuditPanel?.setVisible(view === 'audit');
     schedule();
   }
 

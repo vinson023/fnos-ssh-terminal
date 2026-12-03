@@ -5,6 +5,7 @@ import path from 'node:path';
 import fsp from 'node:fs/promises';
 import { Transform } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
+import { once } from 'node:events';
 import { randomBytes } from 'node:crypto';
 import dns from 'node:dns/promises';
 import express from 'express';
@@ -27,13 +28,26 @@ import { reapSessions } from './lib/reaper.js';
 import { describeSessions } from './lib/sessionview.js';
 import { SftpService } from './lib/sftp.js';
 import { MAX_EDIT_BYTES, createTextFile, readTextFile, writeTextFile } from './lib/editor.js';
+import {
+  appendAudit, appendDenied, csvHeader, csvLine, iterateAudit, queryAudit,
+} from './lib/auditlog.js';
 
 const PROTO = 'sshapp.v1';
+/** 单次导出行数上限：CSV 是给人看/给 Excel 开的，再多也不是"导出"该干的事 */
+const AUDIT_EXPORT_MAX = 200000;
 const log = (...a) => console.log(new Date().toISOString(), ...a);
 
 /* ───────────────────────── 用户上下文 ───────────────────────── */
 
 const ctxCache = new Map();
+
+/**
+ * 会话 ID → 属主 uid。ctx.sessions 是按用户分片的，拿别人的 sessionId
+ * 去查只会得到「不存在」，无从区分「真不存在」和「越权试探」。多存这一张
+ * 全局表（只存 id → uid，不含任何业务数据）就是为了把后者记下来。
+ */
+const sessionOwner = new Map();
+
 function ctxFor(uid) {
   const key = String(uid || '');
   if (!isValidUid(key)) throw new SshError('BAD_UID', '用户标识不合法');
@@ -166,10 +180,26 @@ async function getHost(ctx, id) {
   return db.hosts.find((h) => h.id === id) || null;
 }
 
+/**
+ * 审计落盘。失败只打日志不抛：写不进审计（磁盘满、权限）不该让用户的
+ * 文件传到一半就断，但必须在服务日志里留下痕迹，否则"审计静默失效"
+ * 比没有审计更危险。
+ */
 async function audit(ctx, entry) {
-  const line = JSON.stringify({ ts: new Date().toISOString(), uid: ctx.uid, ...entry }) + '\n';
-  await fsp.mkdir(path.dirname(ctx.files.audit), { recursive: true, mode: 0o700 });
-  await fsp.appendFile(ctx.files.audit, line, { mode: 0o600 });
+  try {
+    await appendAudit(ctx.files.audit, ctx.uid, entry);
+  } catch (e) {
+    log(`⚠️  审计写入失败：${e.message}`, JSON.stringify(entry).slice(0, 200));
+  }
+}
+
+/** 无法归属到具体用户的拒绝事件（身份缺失 / 非法 uid）。 */
+async function auditDenied(entry) {
+  try {
+    await appendDenied(path.join(DATA_ROOT, 'denied.log'), entry);
+  } catch (e) {
+    log(`⚠️  拒绝事件写入失败：${e.message}`);
+  }
 }
 
 /* ───────────────────────── 出站管控 ───────────────────────── */
@@ -250,9 +280,23 @@ function resolveIdentity(headers) {
 function requireIdentity(req, res, next) {
   const r = resolveIdentity(req.headers);
   if (r.error === 'BAD_UID') {
+    // 记到共享的 denied.log：这时还没有可信 uid，只能记来源与原始头
+    void auditDenied({
+      event: 'identity_denied',
+      reason: 'bad_uid',
+      raw: String(req.headers['x-trim-userid'] || '').slice(0, 80),
+      ip: req.socket?.remoteAddress || null,
+      path: req.originalUrl,
+    });
     return res.status(400).json({ code: 'BAD_UID', message: '用户标识不合法（仅允许字母、数字、下划线与短横线）' });
   }
   if (r.error) {
+    void auditDenied({
+      event: 'identity_denied',
+      reason: 'no_identity',
+      ip: req.socket?.remoteAddress || null,
+      path: req.originalUrl,
+    });
     return res.status(401).json({
       code: 'NO_IDENTITY',
       message: '缺少身份信息：请通过飞牛网关访问；本地调试需设置 ALLOW_ANON=1',
@@ -437,7 +481,9 @@ const SFTP_HTTP = {
 };
 
 function sendSftpError(res, e) {
-  if (res.headersSent) return;
+  // 已经在流式响应中（导出 CSV）：头都发出去了，改不了状态码，只能断开，
+  // 否则浏览器会一直等一个永远不结束的响应
+  if (res.headersSent) return res.destroy();
   const code = e?.code || 'SFTP_FAILED';
   const status = SFTP_HTTP[code] || 500;
   if (status >= 500) log(`sftp error ${code}:`, e?.message);
@@ -489,13 +535,29 @@ function safeFileName(raw) {
   return name;
 }
 
+/**
+ * 请求里出现了别人的会话 ID：正常客户端不会这么干，记一笔越权尝试。
+ * 之所以不直接 403，是因为不能向攻击者确认「这个 ID 存在且属于别人」——
+ * 对外仍统一回 SESSION_NOT_FOUND，只是自己这边留证据。
+ */
+function noteForeignSession(ctx, sessionId, where) {
+  if (typeof sessionId !== 'string') return;
+  const owner = sessionOwner.get(sessionId);
+  if (!owner || owner === ctx.uid) return;
+  log(`⚠️  uid=${ctx.uid} 访问了 uid=${owner} 的会话 ${sessionId}（${where}）`);
+  void audit(ctx, { event: 'access_denied', sessionId, owner, where });
+}
+
 // 打开 SFTP 通道是异步的，单独包一层；失败时不要把半成品留在会话上
 async function sftpOf(ctx, sessionId) {
   if (!sessionId || typeof sessionId !== 'string') {
     throw new SshError('BAD_REQUEST', '缺少 sessionId：SFTP 依附于一个已打开的 SSH 会话');
   }
   const s = ctx.sessions.get(sessionId);
-  if (!s) throw new SshError('SESSION_NOT_FOUND', '会话不存在或已结束，请重新连接主机');
+  if (!s) {
+    noteForeignSession(ctx, sessionId, 'sftp');
+    throw new SshError('SESSION_NOT_FOUND', '会话不存在或已结束，请重新连接主机');
+  }
   if (s.closed) throw new SshError('SESSION_NOT_FOUND', '会话已结束，请重新连接主机');
   if (s.sftp && !s.sftp.closed) return { session: s, svc: s.sftp };
   try {
@@ -776,7 +838,10 @@ function tunnelsOf(ctx, sessionId) {
     throw new SshError('BAD_REQUEST', '缺少 sessionId：隧道依附于一个已打开的 SSH 会话');
   }
   const s = ctx.sessions.get(sessionId);
-  if (!s) throw new SshError('SESSION_NOT_FOUND', '会话不存在或已结束，请重新连接主机');
+  if (!s) {
+    noteForeignSession(ctx, sessionId, 'tunnel');
+    throw new SshError('SESSION_NOT_FOUND', '会话不存在或已结束，请重新连接主机');
+  }
   if (s.closed) throw new SshError('SESSION_NOT_FOUND', '会话已结束，请重新连接主机');
   return s;
 }
@@ -855,6 +920,52 @@ app.delete(['/api/tunnels/:id', '/app/sshapp/api/tunnels/:id'], ah(async (req, r
   pushTunnels(s);
   await audit(ctx, { event: 'tunnel_remove', sessionId: s.id, tunnel: t.describe, id: t.id });
   res.json({ ok: true, tunnels: snapshotTunnels(s) });
+}));
+
+
+/* ───────────────────────── 审计查询（M3-05） ─────────────────────────
+ *
+ * 日志按用户分文件（users/<uid>/audit.log），"能查什么"天然被身份限死：
+ * 没有跨用户查询的入口，也就没有额外授权判断——这一点比加一个 admin 角色更可靠。
+ *
+ * 分页用反向游标（before = 上一页最旧一行的字节偏移），不是页码：日志在
+ * 尾部持续追加，页码会漂，偏移不会。
+ */
+
+app.get(['/api/audit', '/app/sshapp/api/audit'], ah(async (req, res) => {
+  const ctx = ctxFor(req.uid);
+  const before = req.query.before === undefined || req.query.before === '' ? null : Number(req.query.before);
+  const page = await queryAudit(ctx.files.audit, {
+    from: req.query.from,
+    to: req.query.to,
+    type: req.query.type,
+    q: req.query.q,
+    limit: req.query.limit,
+    before: Number.isFinite(before) ? before : null,
+  });
+  res.setHeader('Cache-Control', 'no-store');
+  res.json({ ...page, serverTime: new Date().toISOString() });
+}));
+
+// 导出：流式写，不把整份日志读进内存；上限 20 万行，防止一次点出几百兆。
+app.get(['/api/audit/export', '/app/sshapp/api/audit/export'], ah(async (req, res) => {
+  const ctx = ctxFor(req.uid);
+  const filter = {
+    from: req.query.from, to: req.query.to, type: req.query.type, q: req.query.q,
+  };
+  const stamp = new Date().toISOString().slice(0, 10).replace(/-/g, '');
+  res.setHeader('Content-Type', 'text/csv; charset=utf-8');
+  res.setHeader('Content-Disposition', `attachment; filename="sshapp-audit-${stamp}.csv"`);
+  res.setHeader('Cache-Control', 'no-store');
+  res.write(csvHeader());
+  let rows = 0;
+  for await (const rec of iterateAudit(ctx.files.audit, filter)) {
+    if (rows >= AUDIT_EXPORT_MAX) break;
+    rows += 1;
+    if (!res.write(csvLine(rec))) await once(res, 'drain');
+  }
+  res.end();
+  void audit(ctx, { event: 'audit_export', rows, filter, truncated: rows >= AUDIT_EXPORT_MAX });
 }));
 
 
@@ -1078,6 +1189,18 @@ wss.on('connection', (ws) => {
       if (e instanceof SshError) {
         send(ws, 'error', { sessionId: d.sessionId, code: e.code, message: e.message, ...e.extra });
         if (e.code === 'SSH_HOSTKEY_UNKNOWN' || e.code === 'SSH_HOSTKEY_CHANGED') {
+          // 主机密钥变化是审计必须留痕的事件之一：真出事时这是唯一的线索
+          const changed = e.code === 'SSH_HOSTKEY_CHANGED';
+          const rec = d.hostId ? await getHost(ctx, d.hostId).catch(() => null) : null;
+          void audit(ctx, {
+            event: changed ? 'hostkey_changed' : 'hostkey_unknown',
+            hostId: d.hostId || null,
+            host: rec?.host || d.host || null,
+            port: rec?.port || null,
+            ip: ws._socket?.remoteAddress || null,
+            fingerprint: e.extra?.fingerprint || null,
+            previous: e.extra?.previous || null,
+          });
           send(ws, 'hostKeyVerify', {
             hostId: d.hostId,
             fingerprint: e.extra.fingerprint,
@@ -1281,8 +1404,20 @@ async function doOpen(ws, ctx, d) {
   session.cleanupTransport = tr.cleanup;
   session.tunnels = [];
   ctx.sessions.set(session.id, session);
+  sessionOwner.set(session.id, ctx.uid);
   session.view = ws;
   session.detachedAt = null;
+  session.remoteIp = ws._socket?.remoteAddress || null;
+  if (d.trust === true) {
+    void audit(ctx, {
+      event: 'hostkey_trusted',
+      hostId: host.id,
+      host: host.host,
+      port: host.port,
+      ip: session.remoteIp,
+      fingerprint: session.hostKey,
+    });
+  }
   session.pushTunnels = () => send(session.view || ws, 'tunnels', {
     sessionId: session.id,
     tunnels: snapshotTunnels(session),
@@ -1307,6 +1442,20 @@ async function doOpen(ws, ctx, d) {
     // 会话可能已经换了视图，退给最后一个还活着的视图
     send(session.view || ws, 'exit', { sessionId: session.id, code, signal });
     ctx.sessions.delete(session.id);
+    sessionOwner.delete(session.id);
+    // 会话结束必须留一条：只有 session_open 的日志答不了「这次连了多久、
+    // 是正常退出还是被信号杀掉」。时长算到关闭这一刻，非用户退出也算。
+    void audit(ctx, {
+      event: 'session_close',
+      sessionId: session.id,
+      hostId: session.hostId,
+      host: host.host,
+      port: host.port,
+      ip: session.remoteIp || null,
+      durationMs: Math.max(0, Date.now() - (session.createdAt || Date.now())),
+      exitCode: Number.isFinite(code) ? code : null,
+      signal: signal || null,
+    });
   });
 
   // 隧道：全部按配置建出来（含 disabled 的，运行态页面要能就地打开），
@@ -1332,7 +1481,8 @@ async function doOpen(ws, ctx, d) {
 
   await audit(ctx, {
     event: 'session_open', sessionId: session.id, hostId: host.id,
-    host: host.host, port: host.port, from: ws._socket?.remoteAddress || null,
+    host: host.host, port: host.port, ip: session.remoteIp,
+    from: session.remoteIp,
     hostKey: session.hostKey, auth: host.auth, via: tr.via,
     term: term.termType, encoding: term.encoding || 'utf-8',
   });

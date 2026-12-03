@@ -83,6 +83,7 @@
       <button class="tab is-active" data-view="files">文件</button>
       <button class="tab" data-view="transfers">传输<span class="tab-badge" id="xfer-badge" hidden>0</span></button>
       <button class="tab" data-view="tunnels">隧道<span class="tab-badge" id="tunnel-badge" hidden>0</span></button>
+      <button class="tab" data-view="audit">审计</button>
       <button class="tab" disabled>命令</button>
       <span class="spacer"></span>
       <span class="files-sel" id="f-selinfo"></span>
@@ -170,6 +171,40 @@
         <div class="tn-list" id="tn-list"></div>
         <p class="placeholder tn-empty" id="tn-empty">这个会话还没有隧道。隧道随会话启动、随会话结束——可以在「连接设置 → 隧道」里预先配置，也可以在这里临时开一条。</p>
       </div>
+    </div>
+
+    <!-- 审计页签：会话元数据查询（M3-05）。只读；数据来自 users/<uid>/audit.log，
+         页面能看到的永远只有本人的记录 -->
+    <div class="audit-view" id="audit-view" hidden>
+      <div class="au-bar">
+        <select id="au-range" title="时间范围">
+          <option value="today">今天</option>
+          <option value="7d">近 7 天</option>
+          <option value="30d">近 30 天</option>
+          <option value="all">全部</option>
+        </select>
+        <select id="au-type" title="事件类型">
+          <option value="">全部事件</option>
+          <option value="session">会话</option>
+          <option value="sftp">文件</option>
+          <option value="tunnel">隧道</option>
+          <option value="host">连接配置</option>
+          <option value="hostkey,access,identity">安全</option>
+        </select>
+        <input id="au-q" type="search" placeholder="搜索主机 / 路径 / IP" autocomplete="off" />
+        <span class="spacer"></span>
+        <button class="ghost sm" id="au-refresh" title="按当前条件重新查询">刷新</button>
+        <button class="ghost sm" id="au-export" title="按当前条件导出 CSV">导出</button>
+      </div>
+      <div class="au-head">
+        <span>时间</span><span>事件</span><span>对象</span><span>结果</span>
+      </div>
+      <div class="au-scroll">
+        <div class="au-list" id="au-list"></div>
+        <p class="placeholder au-empty" id="au-empty" hidden></p>
+        <button class="au-more" id="au-more" hidden>加载更早的记录</button>
+      </div>
+      <div class="au-foot"><span id="au-stat">—</span></div>
     </div>
 
     <div class="files-foot"><span id="f-status">未连接：先在左侧选择一台主机</span></div>
@@ -575,5 +610,6 @@
 <script src="./editor.js?v=0.2.2"></script>
 <script src="./files.js?v=0.2.3"></script>
 <script src="./tunnels.js?v=0.2.4"></script>
+<script src="./audit.js?v=0.2.4"></script>
 </body>
 </html>
