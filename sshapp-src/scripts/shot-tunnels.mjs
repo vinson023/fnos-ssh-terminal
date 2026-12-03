@@ -268,10 +268,10 @@ async function main() {
       overlap,
       headRowGap: Math.round(Math.abs(head.bottom - first.top)),
       headX: Math.round(document.querySelector('.tn-head span').getBoundingClientRect().left),
-      rowX: Math.round(first.left + 10),
+      rowX: Math.round(first.left + 12),
       over: view.scrollWidth - view.clientWidth,
       scrollOver: scroll.scrollWidth - scroll.clientWidth,
-      actOverflow: Math.round(act.right - (first.right - 10)),
+      actOverflow: Math.round(act.right - (first.right - 12)),
       textClipped: txt.scrollWidth > txt.clientWidth + 1,
     };
   })()`);
