@@ -120,7 +120,7 @@
 - 握手结束用 `Duplex` 包一层把余量推到流首，而不是 unshift
 - 顺带修掉域名型绑定地址少读一个长度字节的越界
 
-**验证**：新增 `scripts/test-proxy.mjs`，模拟「问候分片 + 应答粘包」「CONNECT 头与数据粘包」「407」「连接被拒」四个场景，4/4 通过。
+**验证**：新增 `sshapp-src/scripts/test-proxy.mjs`，模拟「问候分片 + 应答粘包」「CONNECT 头与数据粘包」「407」「连接被拒」四个场景，4/4 通过。
 
 ### 缺陷 3：`hasKey` 从未持久化，私钥主机被误判为「没有私钥」
 
@@ -225,7 +225,7 @@ bash scripts/deploy-fpk.sh     # 备份 → 卸载 → 安装 → 恢复 → 启
 
 | 脚本 | 用途 |
 |---|---|
-| `scripts/test-proxy.mjs` | 代理握手单测（分片 / 粘包 / 407 / 拒绝），`node scripts/test-proxy.mjs` |
+| `sshapp-src/scripts/test-proxy.mjs` | 代理握手单测（分片 / 粘包 / 407 / 拒绝），`npm test` |
 | `scripts/gen-batch-*.mjs` | 生成 `agent-browser batch` 的 stdin JSON，覆盖编辑器 / 私钥 / 跳板 / 隧道 / 编码 / 删除 |
 
 ### 环境清理

@@ -43,50 +43,83 @@ function ctxFor(uid) {
 
 /* ─────────────── 凭据读写（落盘 vs 仅内存） ─────────────── */
 
+function memOf(ctx, id) {
+  return ctx.mem.get(id) || {};
+}
+
+function setMem(ctx, id, field, value) {
+  ctx.mem.set(id, { ...memOf(ctx, id), [field]: value });
+}
+
+function dropMem(ctx, id, field) {
+  const m = ctx.mem.get(id);
+  if (!m) return;
+  delete m[field];
+  if (!Object.keys(m).length) ctx.mem.delete(id);
+}
+
+/** 从内存与密钥库同时删除 */
+async function evictSecret(ctx, id, field) {
+  dropMem(ctx, id, field);
+  if (await ctx.secrets.get(id, field)) await ctx.secrets.set(id, field, '');
+}
+
+/** 落盘 → 内存：删掉密文，但本进程内仍可继续用 */
+async function evictToMemory(ctx, id, field) {
+  const v = await ctx.secrets.get(id, field);
+  if (!v) return;
+  setMem(ctx, id, field, v);
+  await ctx.secrets.set(id, field, '');
+}
+
+/**
+ * 凭据策略的唯一出口（别在别处再写一遍）：
+ *   记住    → 进密钥库（加密落盘），清掉内存副本；
+ *   不记住  → 只进内存，并删除库里已有的旧密文；
+ *   不记住且本次没提交新值 → 把库里那份「搬」到内存再删盘：
+ *   既满足「不落盘」，又不会把已保存的连接当场弄坏（进程重启后需重新输入）。
+ * 切换认证方式时，另一种方式留下的凭据全部清除，避免幽灵凭据。
+ *
+ * 历史缺陷：私钥曾无视 remember 直接落盘，与本函数第一行注释的承诺相反。
+ */
 async function applyCredentials(ctx, id, rec, body) {
   const remember = !rec.noRememberPassword;
   const str = (k) => (typeof body[k] === 'string' ? body[k] : '');
 
-  // 代理密码：与主机密码同策略（记住则落盘，否则仅内存）
-  const proxyPw = typeof body.proxy?.password === 'string' ? body.proxy.password : '';
-  if (proxyPw) {
-    if (remember) {
-      await ctx.secrets.set(id, 'proxyPassword', proxyPw);
-      const m = ctx.mem.get(id);
-      if (m) { delete m.proxyPassword; if (!Object.keys(m).length) ctx.mem.delete(id); }
-    } else {
-      ctx.mem.set(id, { ...(ctx.mem.get(id) || {}), proxyPassword: proxyPw });
+  const keep = async (field, value) => {
+    if (value) {
+      if (remember) {
+        await ctx.secrets.set(id, field, value);
+        dropMem(ctx, id, field);
+      } else {
+        setMem(ctx, id, field, value);
+        if (await ctx.secrets.get(id, field)) await ctx.secrets.set(id, field, '');
+      }
+      return;
     }
+    if (!remember) await evictToMemory(ctx, id, field);
+  };
+
+  const proxy = body.proxy;
+  if (proxy && (proxy.kind === 'socks5' || proxy.kind === 'http')) {
+    await keep('proxyPassword', typeof proxy.password === 'string' ? proxy.password : '');
+  } else {
+    await evictSecret(ctx, id, 'proxyPassword');
   }
 
   if (rec.auth === 'key') {
-    if (str('privateKey')) await ctx.secrets.set(id, 'privateKey', str('privateKey'));
-    const pp = str('passphrase');
-    if (pp) {
-      if (remember) {
-        await ctx.secrets.set(id, 'passphrase', pp);
-        const m = ctx.mem.get(id);
-        if (m) { delete m.passphrase; if (!Object.keys(m).length) ctx.mem.delete(id); }
-      } else {
-        ctx.mem.set(id, { ...(ctx.mem.get(id) || {}), passphrase: pp });
-      }
-    }
+    await keep('privateKey', str('privateKey'));
+    await keep('passphrase', str('passphrase'));
+    await evictSecret(ctx, id, 'password');
   } else {
-    const pw = str('password');
-    if (pw) {
-      if (remember) {
-        await ctx.secrets.set(id, 'password', pw);
-        const m = ctx.mem.get(id);
-        if (m) { delete m.password; if (!Object.keys(m).length) ctx.mem.delete(id); }
-      } else {
-        ctx.mem.set(id, { ...(ctx.mem.get(id) || {}), password: pw });
-      }
-    }
+    await keep('password', str('password'));
+    await evictSecret(ctx, id, 'privateKey');
+    await evictSecret(ctx, id, 'passphrase');
   }
 }
 
 async function credentialsFor(ctx, rec) {
-  const mem = ctx.mem.get(rec.id) || {};
+  const mem = memOf(ctx, rec.id);
   const stored = {
     password: await ctx.secrets.get(rec.id, 'password'),
     passphrase: await ctx.secrets.get(rec.id, 'passphrase'),
@@ -95,7 +128,8 @@ async function credentialsFor(ctx, rec) {
   return {
     password: mem.password || stored.password || '',
     passphrase: mem.passphrase || stored.passphrase || '',
-    privateKey: stored.privateKey || '',
+    // 私钥同样支持「仅内存」，与密码策略保持一致
+    privateKey: mem.privateKey || stored.privateKey || '',
   };
 }
 
@@ -241,8 +275,7 @@ app.put(['/api/hosts/:id', '/app/sshapp/api/hosts/:id'], async (req, res) => {
 
   if (!rec) return res.status(404).json({ code: 'NOT_FOUND', message: '主机不存在' });
 
-  // 认证方式切到私钥时，清掉残留的密码
-  if (rec.auth === 'key') await ctx.secrets.set(id, 'password', '');
+  // 认证方式切换后，另一侧的残留凭据由 applyCredentials 统一清理（含内存）
   await applyCredentials(ctx, id, rec, body);
   await audit(ctx, { event: 'host_updated', hostId: id, host: rec.host, port: rec.port });
   res.json({ host: await publicHostOf(ctx, rec) });

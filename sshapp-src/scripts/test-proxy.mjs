@@ -1,7 +1,7 @@
 // 代理握手单测：模拟「应答与绑定地址粘在一个 TCP 包」的情况。
 // 旧实现用 unshift 回填余量，在 flowing 模式下会丢包 → 握手卡死。
 import net from 'node:net';
-import { openTransport } from '../sshapp-src/backend/lib/netproxy.js';
+import { openTransport } from '../backend/lib/netproxy.js';
 
 function listen(handler) {
   return new Promise((resolve) => {

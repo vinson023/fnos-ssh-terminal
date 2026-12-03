@@ -7,7 +7,10 @@
   "main": "backend/server.js",
   "scripts": {
     "start": "node backend/server.js",
-    "smoke": "node scripts/smoke.mjs"
+    "smoke": "node scripts/smoke.mjs",
+    "test": "node scripts/test-proxy.mjs && node scripts/test-credentials.mjs",
+    "test:proxy": "node scripts/test-proxy.mjs",
+    "test:cred": "node scripts/test-credentials.mjs"
   },
   "dependencies": {
     "@xterm/addon-fit": "^0.10.0",
