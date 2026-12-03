@@ -455,6 +455,79 @@ button.ghost:hover { background: var(--surface-2); }
 .xfer-cancel:hover { color: var(--danger); }
 .xfer.is-fail .xfer-bar > i { background: var(--danger); }
 
+/* ── 传输队列（M2-04）：独立页签 + 增量渲染的任务行 ── */
+.tab-badge {
+  display: inline-block; min-width: 15px; margin-left: 5px; padding: 0 4px;
+  border-radius: 8px; background: var(--accent); color: #fff;
+  font-size: 10px; line-height: 15px; text-align: center; vertical-align: 1px;
+}
+.tab-badge.is-err { background: var(--danger); }
+
+.transfers-view { flex: 1; min-height: 0; display: flex; flex-direction: column; }
+
+.tx-bar {
+  display: flex; align-items: center; gap: 8px;
+  padding: 5px 8px; border-bottom: 1px solid var(--border); flex: none;
+}
+.tx-bar button.sm { padding: 3px 8px; font-size: 11px; border-radius: 5px; }
+.tx-bar button.ghost:disabled { opacity: .45; cursor: default; }
+.tx-bar button.ghost:not(:disabled):hover { background: var(--surface-2); }
+.tx-bar button.is-on { color: var(--warn); border-color: var(--warn); }
+.tx-conc { display: flex; align-items: center; gap: 4px; font-size: 11px; color: var(--text-dim); }
+.tx-conc select {
+  font-size: 11px; padding: 2px 4px; border-radius: 5px;
+  border: 1px solid var(--border); background: var(--surface); color: var(--text);
+}
+.tx-stat { font-size: 11px; color: var(--text-dim); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+.tx-scroll { flex: 1; min-height: 0; overflow: auto; padding: 4px 8px 10px; }
+.tx-empty { padding: 18px 4px; }
+
+.tx {
+  display: flex; align-items: center; gap: 8px;
+  padding: 6px 2px; border-bottom: 1px solid var(--border);
+}
+.tx:last-child { border-bottom: 0; }
+.tx-ico {
+  flex: none; width: 18px; height: 18px; border-radius: 50%;
+  display: flex; align-items: center; justify-content: center;
+  font-size: 11px; color: var(--text-dim); background: var(--surface-2);
+}
+.tx-ico.is-up { color: var(--accent); }
+.tx-main { flex: 1; min-width: 0; }
+.tx-line { display: flex; align-items: baseline; gap: 6px; }
+.tx-name {
+  flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  font-size: 12px;
+}
+.tx-pct { flex: none; font-size: 11px; color: var(--text-dim); font-variant-numeric: tabular-nums; }
+.tx-bar { margin: 3px 0 2px; height: 4px; background: var(--surface-2); border-radius: 2px; overflow: hidden; }
+.tx-bar > i { display: block; height: 100%; width: 0; background: var(--accent); transition: width .18s linear; }
+.tx-sub {
+  font-size: 10.5px; color: var(--text-dim);
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+/* 操作按钮平时半透明，鼠标移上去才显眼——一屏十几行时不该被按钮淹掉 */
+.tx-act { flex: none; display: flex; gap: 4px; opacity: .5; }
+.tx:hover .tx-act, .tx-act:focus-within { opacity: 1; }
+.tx-btn {
+  border: 1px solid var(--border); background: transparent; color: var(--text-dim);
+  font-size: 11px; padding: 1px 7px; border-radius: 5px; cursor: pointer; white-space: nowrap;
+}
+.tx-btn:hover { background: var(--surface-2); color: var(--text); }
+.tx.is-done .tx-bar > i { background: var(--ok); }
+.tx.is-fail .tx-bar > i { background: var(--danger); }
+.tx.is-cancel .tx-bar > i, .tx.is-queued .tx-bar > i { background: #9ca3af; }
+.tx.is-fail .tx-sub { color: var(--danger); }
+.tx.is-restored .tx-name { color: var(--text-dim); }
+.tx-sep {
+  margin: 10px 2px 2px; padding-top: 8px; border-top: 1px dashed var(--border);
+  font-size: 10.5px; color: var(--text-dim);
+}
+.xfer.is-queued .xfer-bar > i { background: #9ca3af; }
+.xfer-more { font-size: 10.5px; color: var(--text-dim); padding: 2px 0; }
+.transfers { cursor: pointer; }
+
 .files-foot {
   flex: none; padding: 3px 10px; border-top: 1px solid var(--border);
   color: var(--text-dim); font-size: 11px;

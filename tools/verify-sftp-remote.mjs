@@ -133,6 +133,33 @@ async function main() {
     const dlMs = Date.now() - t0;
     check('下载 4MB 且校验一致', dlBig.status === 200 && dlBig.buf.length === BIG && dlBig.buf.equals(big), `${dlMs}ms ${(BIG / 1024 / 1024 / (dlMs / 1000)).toFixed(1)}MB/s`);
 
+    // ── 并发（M2-04）：前端默认同时传 2 个，后端必须撑得住同一条 SSH 上的多路 SFTP ──
+    const parBodies = [0, 1, 2].map((i) => crypto.randomBytes(1024 * 1024 + i));
+    t0 = Date.now();
+    const parUps = await Promise.all(parBodies.map((body, i) => req(
+      'POST',
+      `/api/sftp/upload${q(`&path=${encodeURIComponent(DIR)}&name=par-${i}.bin`)}`,
+      body,
+      { 'Content-Type': 'application/octet-stream' }
+    )));
+    const parMs = Date.now() - t0;
+    check('三路并发上传全部成功', parUps.every((r) => r.status === 200), `${parMs}ms ${parUps.map((r) => r.status).join(',')}`);
+
+    const parDowns = await Promise.all(parBodies.map((body, i) => req(
+      'GET', `/api/sftp/download${q(`&path=${encodeURIComponent(`${DIR}/par-${i}.bin`)}`)}`
+    )));
+    check('并发上传的文件逐字节一致',
+      parDowns.every((r, i) => r.status === 200 && r.buf.equals(parBodies[i])),
+      parDowns.map((r) => `${r.status}/${r.buf.length}`).join(' '));
+
+    // 上传同时下载，两条流互不干扰（共用同一个 session，开的是不同 channel）
+    const [mixUp, mixDown] = await Promise.all([
+      req('POST', `/api/sftp/upload${q(`&path=${encodeURIComponent(DIR)}&name=mix.bin`)}`, parBodies[0], { 'Content-Type': 'application/octet-stream' }),
+      req('GET', `/api/sftp/download${q(`&path=${encodeURIComponent(`${DIR}/par-1.bin`)}`)}`),
+    ]);
+    check('上传与下载可同时进行', mixUp.status === 200 && mixDown.status === 200
+      && mixDown.buf.equals(parBodies[1]), `${mixUp.status}/${mixDown.status}`);
+
     // ── 冲突与清理 ──
     const dup = await req('POST', `/api/sftp/upload${q(`&path=${encodeURIComponent(DIR)}&name=${encodeURIComponent(smallName)}`)}`, Buffer.from('x'), { 'Content-Type': 'application/octet-stream' });
     check('同名文件默认 409', dup.status === 409 && dup.json?.code === 'SFTP_EXISTS', dup.text.slice(0, 80));

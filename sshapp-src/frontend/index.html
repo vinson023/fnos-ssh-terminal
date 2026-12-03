@@ -5,7 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
 <title>SSH 终端</title>
 <link rel="stylesheet" href="./vendor/xterm.css" />
-<link rel="stylesheet" href="./app.css?v=0.2.2" />
+<link rel="stylesheet" href="./app.css?v=0.2.3" />
 </head>
 <body>
 <div class="app" id="app">
@@ -80,8 +80,8 @@
   <!-- 右下：文件面板（SFTP 双栏：左侧目录树 / 右侧文件表） -->
   <section class="panel" id="panel">
     <div class="panel-tabs">
-      <button class="tab is-active" data-panel="files">文件</button>
-      <button class="tab" disabled>传输</button>
+      <button class="tab is-active" data-view="files">文件</button>
+      <button class="tab" data-view="transfers">传输<span class="tab-badge" id="xfer-badge" hidden>0</span></button>
       <button class="tab" disabled>隧道</button>
       <button class="tab" disabled>命令</button>
       <span class="spacer"></span>
@@ -128,6 +128,28 @@
       </div>
 
       <div class="transfers" id="f-transfers" hidden></div>
+    </div>
+
+    <!-- 传输页签：独立的队列视图（M2-04） -->
+    <div class="transfers-view" id="transfers-view" hidden>
+      <div class="tx-bar">
+        <button class="ghost sm" id="tx-pause">暂停排队</button>
+        <label class="tx-conc">并发
+          <select id="tx-conc" title="同时传输的文件数">
+            <option value="1">1</option>
+            <option value="2">2</option>
+            <option value="3">3</option>
+            <option value="4">4</option>
+          </select>
+        </label>
+        <span class="spacer"></span>
+        <span class="tx-stat" id="tx-stat"></span>
+        <button class="ghost sm" id="tx-clear" disabled>清空已结束</button>
+      </div>
+      <div class="tx-scroll">
+        <div class="tx-list" id="tx-list"></div>
+        <p class="placeholder tx-empty" id="tx-empty">还没有传输任务。在「文件」里上传或下载，任务会排在这里。</p>
+      </div>
     </div>
 
     <div class="files-foot"><span id="f-status">未连接：先在左侧选择一台主机</span></div>
@@ -488,7 +510,9 @@
 <script src="./vendor/addon-fit.js"></script>
 <script src="./app.js?v=0.2.0"></script>
 <script src="./highlight.js?v=0.2.2"></script>
+<script src="./transfer-core.js?v=0.2.3"></script>
+<script src="./transfers.js?v=0.2.3"></script>
 <script src="./editor.js?v=0.2.2"></script>
-<script src="./files.js?v=0.2.2"></script>
+<script src="./files.js?v=0.2.3"></script>
 </body>
 </html>

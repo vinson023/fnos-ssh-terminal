@@ -8,9 +8,10 @@
   "scripts": {
     "start": "node backend/server.js",
     "smoke": "node scripts/smoke.mjs",
-    "test": "npm run test:unit && npm run test:hl && npm run test:sftp && npm run test:ws && npm run test:attach && npm run test:cred && npm run test:id",
+    "test": "npm run test:unit && npm run test:hl && npm run test:xfer && npm run test:sftp && npm run test:ws && npm run test:attach && npm run test:cred && npm run test:id",
     "test:unit": "node scripts/test-proxy.mjs && node scripts/test-session-reclaim.mjs",
     "test:hl": "node scripts/test-highlight.mjs",
+    "test:xfer": "node scripts/test-transfer.mjs",
     "test:ws": "node scripts/test-ws-liveness.mjs",
     "test:attach": "node scripts/test-detach-attach.mjs",
     "test:sftp": "node scripts/test-sftp.mjs",
@@ -18,7 +19,7 @@
     "test:reclaim": "node scripts/test-session-reclaim.mjs",
     "test:cred": "node scripts/test-credentials.mjs",
     "test:id": "node scripts/test-identity.mjs",
-    "verify:ui": "node scripts/shot-files.mjs && node scripts/shot-editor.mjs",
+    "verify:ui": "node scripts/shot-files.mjs && node scripts/shot-editor.mjs && node scripts/shot-transfers.mjs",
     "verify:files": "node scripts/shot-files.mjs",
     "verify:editor": "node scripts/shot-editor.mjs"
   },

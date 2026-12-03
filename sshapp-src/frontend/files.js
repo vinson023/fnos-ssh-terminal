@@ -23,8 +23,6 @@ window.FilesPanel = (() => {
     sortDir: 1,
     treeChildren: new Map(), // path -> [{name,path}]
     treeOpen: new Set(),
-    transfers: new Map(),
-    xferSeq: 0,
     busy: false,
     expanded: false,
     knownHost: '',
@@ -90,17 +88,6 @@ window.FilesPanel = (() => {
     return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}`;
   }
 
-  function fmtSpeed(bps) {
-    if (!bps || bps < 1) return '—';
-    return `${fmtSize(bps)}/s`;
-  }
-
-  function fmtLeft(sec) {
-    if (!Number.isFinite(sec) || sec <= 0) return '';
-    if (sec < 60) return `${Math.ceil(sec)} 秒`;
-    return `${Math.ceil(sec / 60)} 分`;
-  }
-
   function parentOf(p) {
     if (!p || p === '/') return '/';
     const i = p.lastIndexOf('/');
@@ -117,6 +104,7 @@ window.FilesPanel = (() => {
 
   async function setSession(sessionId) {
     if (!sessionId || sessionId === S.sessionId) return;
+    TransferQueue.setSession(sessionId);
     S.sessionId = sessionId;
     S.path = null;
     S.home = null;
@@ -137,6 +125,7 @@ window.FilesPanel = (() => {
   }
 
   function clear() {
+    TransferQueue.onSessionGone();
     S.sessionId = null;
     S.path = null;
     S.home = null;
@@ -528,215 +517,187 @@ window.FilesPanel = (() => {
     }
   }
 
-  /* ── 下载 ───────────────────────────────── */
+  /* ── 下载 / 上传：都排进传输队列（M2-04） ─────
+   *
+   * 队列负责"什么时候开始、同时几个、失败了要不要重试"，这里只提供
+   * "怎么传"：下载用 fetch 的 ReadableStream，上传用 XHR 的 raw body。
+   * 两条路径都是流式的，NAS 上不落盘。
+   */
 
   const DIRECT_DOWNLOAD_OVER = 64 * 1024 * 1024;
 
+  function saveBlob(blob, name) {
+    const href = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = href;
+    a.download = name;
+    a.rel = 'noopener';
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(href), 60000);
+  }
+
+  /** 交给浏览器原生下载：几百 MB 读进 Blob 会把标签页撑爆 */
+  function nativeDownload(path, name) {
+    const a = document.createElement('a');
+    a.href = `${BASE}api/sftp/download?sessionId=${enc(S.sessionId)}&path=${enc(path)}`;
+    a.download = name;
+    a.rel = 'noopener';
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+  }
+
   function download(entry) {
     if (!entry || entry.type === 'dir') return;
-    const url = `${BASE}api/sftp/download?sessionId=${enc(S.sessionId)}&path=${enc(entry.path)}`;
-
-    // 大文件交给浏览器原生下载：把几百 MB 读进 Blob 会把标签页撑爆，
-    // 而原生下载本来就有进度条和断点续传
-    if ((entry.size || 0) > DIRECT_DOWNLOAD_OVER) {
-      const a = document.createElement('a');
-      a.href = url;
-      a.download = entry.name;
-      a.rel = 'noopener';
-      document.body.appendChild(a);
-      a.click();
-      a.remove();
-      setStatus(`已交给浏览器下载（${fmtSize(entry.size)}）`);
+    if (!S.sessionId) {
+      setStatus('未连接');
       return;
     }
 
-    const ac = new AbortController();
-    const task = addTransfer({ name: entry.name, kind: 'down', total: entry.size || 0, onCancel: () => ac.abort() });
+    if ((entry.size || 0) > DIRECT_DOWNLOAD_OVER) {
+      nativeDownload(entry.path, entry.name);
+      setStatus(`已交给浏览器下载（${fmtSize(entry.size)}）`);
+      // 也记一条，否则历史里会缺一次"我明明下过"
+      TransferQueue.enqueue({
+        kind: 'down',
+        name: entry.name,
+        size: entry.size || 0,
+        path: entry.path,
+        note: '交给浏览器下载',
+        run: () => ({ bytes: entry.size || 0, browser: true }),
+      });
+      return;
+    }
 
-    (async () => {
-      try {
-        const r = await fetch(url, { signal: ac.signal });
-        if (!r.ok) {
-          const j = await r.json().catch(() => ({}));
-          throw fail(j, r.status);
-        }
-        const total = Number(r.headers.get('content-length')) || entry.size || 0;
-        task.setTotal(total);
-
-        const reader = r.body.getReader();
-        const chunks = [];
-        let got = 0;
-        for (;;) {
-          const { done, value } = await reader.read();
-          if (done) break;
-          chunks.push(value);
-          got += value.length;
-          task.progress(got);
-        }
-        const blob = new Blob(chunks, { type: 'application/octet-stream' });
-        const href = URL.createObjectURL(blob);
-        const a = document.createElement('a');
-        a.href = href;
-        a.download = entry.name;
-        document.body.appendChild(a);
-        a.click();
-        a.remove();
-        setTimeout(() => URL.revokeObjectURL(href), 60000);
-        task.done();
-        setStatus(`已下载 ${entry.name}（${fmtSize(got)}）`);
-      } catch (e) {
-        task.fail(e.name === 'AbortError' ? '已取消' : e.message);
-        setStatus(`下载失败：${e.message}`);
-      }
-    })();
+    TransferQueue.enqueue({
+      kind: 'down',
+      name: entry.name,
+      size: entry.size || 0,
+      path: entry.path,
+      extra: { sessionId: S.sessionId, size: entry.size || 0 },
+    });
+    setStatus(`已加入下载队列：${entry.name}`);
   }
 
-  /* ── 上传 ───────────────────────────────── */
+  async function runDownload(job, ctx) {
+    const extra = job.extra || {};
+    if (!extra.sessionId) {
+      throw Object.assign(new Error('会话已断开，请重新连接后再下载'), { code: 'SESSION_NOT_FOUND' });
+    }
+    const url = `${BASE}api/sftp/download?sessionId=${enc(extra.sessionId)}&path=${enc(job.path)}`;
+    const r = await fetch(url, { signal: ctx.signal });
+    if (!r.ok) {
+      const j = await r.json().catch(() => ({}));
+      throw fail(j, r.status);
+    }
+
+    const total = Number(r.headers.get('content-length')) || extra.size || 0;
+    if (total) ctx.setTotal(total);
+
+    const reader = r.body.getReader();
+    const chunks = [];
+    let got = 0;
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      chunks.push(value);
+      got += value.length;
+      ctx.progress(got);
+    }
+    // 中途被取消时不要落一个半截文件：abort 会让上面的 read() 抛 AbortError
+    saveBlob(new Blob(chunks, { type: 'application/octet-stream' }), job.name);
+    return { bytes: got };
+  }
 
   function uploadFiles(fileList) {
+    if (!S.sessionId) {
+      setStatus('未连接');
+      return;
+    }
     if (!S.path) {
       setStatus('先打开一个目录再上传');
       return;
     }
-    for (const file of Array.from(fileList || [])) uploadOne(file, false);
+    const files = Array.from(fileList || []);
+    if (!files.length) return;
+    const dir = S.path;
+    const sessionId = S.sessionId;
+
+    for (const file of files) {
+      TransferQueue.enqueue({
+        kind: 'up',
+        name: file.name,
+        size: file.size,
+        path: dir,
+        extra: { file, dir, sessionId },
+      });
+    }
+    setStatus(files.length === 1
+      ? `已加入上传队列：${files[0].name}`
+      : `已加入上传队列：${files.length} 个文件`);
   }
 
-  function uploadOne(file, overwrite) {
-    const total = file.size;
-    // 同名冲突不预检：多一次 stat 只为了提前 200ms 报错，反而可能和真正
-    // 写入时的状态不一致。让服务端回 409，再问用户要不要覆盖。
-    const task = addTransfer({ name: file.name, kind: 'up', total });
-    const xhr = new XMLHttpRequest();
-    task.setCancel(() => xhr.abort());
+  function sendUpload(job, ctx, overwrite) {
+    const { file, dir, sessionId } = job.extra || {};
+    return new Promise((resolve, reject) => {
+      const xhr = new XMLHttpRequest();
+      const onAbort = () => xhr.abort();
+      ctx.signal.addEventListener('abort', onAbort, { once: true });
 
-    const qs = `?sessionId=${enc(S.sessionId)}&path=${enc(S.path)}&name=${enc(file.name)}${overwrite ? '&overwrite=1' : ''}`;
-    xhr.open('POST', `${BASE}api/sftp/upload${qs}`);
-    xhr.setRequestHeader('Content-Type', 'application/octet-stream');
-    xhr.upload.onprogress = (ev) => {
-      if (ev.lengthComputable) task.progress(ev.loaded);
-    };
-    xhr.onload = async () => {
-      if (xhr.status === 200) {
-        task.done();
-        setStatus(`已上传 ${file.name}（${fmtSize(total)}）`);
-        await refresh();
-        return;
+      const qs = `?sessionId=${enc(sessionId)}&path=${enc(dir)}&name=${enc(file.name)}${overwrite ? '&overwrite=1' : ''}`;
+      xhr.open('POST', `${BASE}api/sftp/upload${qs}`);
+      xhr.setRequestHeader('Content-Type', 'application/octet-stream');
+      xhr.upload.onprogress = (ev) => {
+        if (ev.lengthComputable) ctx.progress(ev.loaded);
+      };
+      xhr.onload = () => {
+        ctx.signal.removeEventListener('abort', onAbort);
+        if (xhr.status === 200) {
+          resolve({ bytes: file.size });
+          return;
+        }
+        let j = {};
+        try {
+          j = JSON.parse(xhr.responseText);
+        } catch { /* 非 JSON */ }
+        reject(fail(j, xhr.status));
+      };
+      xhr.onerror = () => {
+        ctx.signal.removeEventListener('abort', onAbort);
+        reject(Object.assign(new Error('网络中断'), { code: 'NETWORK' }));
+      };
+      xhr.onabort = () => reject(Object.assign(new Error('已取消'), { code: 'ABORTED', name: 'AbortError' }));
+      xhr.send(file);
+    });
+  }
+
+  async function runUpload(job, ctx) {
+    const extra = job.extra || {};
+    if (!extra.file || !extra.dir) {
+      throw Object.assign(new Error('任务信息不完整，请重新上传'), { code: 'CANCELLED' });
+    }
+    let overwrite = extra.overwrite === true;
+    for (;;) {
+      if (ctx.signal.aborted) {
+        throw Object.assign(new Error('已取消'), { code: 'ABORTED', name: 'AbortError' });
       }
-      let j = {};
       try {
-        j = JSON.parse(xhr.responseText);
-      } catch { /* 非 JSON */ }
-      if (xhr.status === 409 && j.code === 'SFTP_EXISTS') {
-        task.drop();
-        const ok = await confirmDialog('文件已存在', `远端已有「${file.name}」，要覆盖它吗？`, '覆盖');
-        if (ok) uploadOne(file, true);
-        return;
+        return await sendUpload(job, ctx, overwrite);
+      } catch (e) {
+        if (e.code !== 'SFTP_EXISTS') throw e;
+        // 同名不预检：多一次 stat 只为了提前 200ms 报错，反而可能和真正写入时
+        // 的状态不一致。让服务端回 409，再问用户要不要覆盖。
+        const ok = await confirmDialog('文件已存在', `远端已有「${job.name}」，要覆盖它吗？`, '覆盖');
+        if (!ok) throw Object.assign(new Error('已跳过（同名）'), { code: 'CANCELLED' });
+        overwrite = true;
       }
-      task.fail(j.message || `HTTP ${xhr.status}`);
-      setStatus(`上传失败：${j.message || xhr.status}`);
-    };
-    xhr.onerror = () => {
-      task.fail('网络中断');
-      setStatus('上传失败：网络中断');
-    };
-    xhr.onabort = () => {
-      task.fail('已取消');
-      setStatus(`已取消上传 ${file.name}`);
-    };
-    xhr.send(file);
+    }
   }
 
-  /* ── 传输列表（进度 / 速度 / 取消） ───────── */
-
-  function addTransfer({ name, kind, total, onCancel }) {
-    const id = ++S.xferSeq;
-    const row = document.createElement('div');
-    row.className = 'xfer';
-
-    const label = document.createElement('span');
-    label.className = 'xfer-name';
-    label.textContent = `${kind === 'up' ? '↑' : '↓'} ${name}`;
-    label.title = name;
-
-    const bar = document.createElement('span');
-    bar.className = 'xfer-bar';
-    const fill = document.createElement('i');
-    bar.appendChild(fill);
-
-    const meta = document.createElement('span');
-    meta.className = 'xfer-meta';
-    meta.textContent = '…';
-
-    const cancel = document.createElement('button');
-    cancel.className = 'xfer-cancel';
-    cancel.type = 'button';
-    cancel.textContent = '✕';
-    cancel.title = '取消';
-
-    row.append(label, bar, meta, cancel);
-    el('f-transfers').appendChild(row);
-    el('f-transfers').hidden = false;
-
-    const started = Date.now();
-    const task = {
-      id,
-      row,
-      cancelFn: onCancel || null,
-      setCancel(fn) {
-        task.cancelFn = fn;
-      },
-      setTotal(n) {
-        task.total = Number(n) || 0;
-        draw(0);
-      },
-      total: Number(total) || 0,
-      got: 0,
-      progress(n) {
-        task.got = n;
-        draw(n);
-      },
-      done() {
-        draw(task.total || task.got, true);
-        setStatus('');
-        setTimeout(() => remove(), 4000);
-      },
-      fail(msg) {
-        row.classList.add('is-fail');
-        meta.textContent = msg || '失败';
-        fill.style.width = '100%';
-        setTimeout(() => remove(), 8000);
-      },
-      drop() {
-        remove();
-      },
-    };
-
-    function draw(got, finished = false) {
-      const pct = task.total > 0 ? Math.min(100, (got / task.total) * 100) : finished ? 100 : 0;
-      fill.style.width = `${pct.toFixed(1)}%`;
-      const sec = (Date.now() - started) / 1000;
-      const speed = sec > 0.2 ? got / sec : 0;
-      const left = speed > 0 && task.total > got ? (task.total - got) / speed : NaN;
-      const bits = [`${fmtSize(got)}${task.total ? ` / ${fmtSize(task.total)}` : ''}`];
-      if (!finished && speed > 0) bits.push(fmtSpeed(speed));
-      if (!finished && Number.isFinite(left) && left > 0.5) bits.push(`剩 ${fmtLeft(left)}`);
-      meta.textContent = finished ? `完成 · ${fmtSize(got)}` : bits.join(' · ');
-    }
-
-    function remove() {
-      row.remove();
-      S.transfers.delete(id);
-      if (!S.transfers.size) el('f-transfers').hidden = true;
-    }
-
-    cancel.onclick = () => {
-      task.cancelFn?.();
-    };
-
-    S.transfers.set(id, task);
-    draw(0);
-    return task;
-  }
+  TransferQueue.register('down', runDownload);
+  TransferQueue.register('up', runUpload);
 
   /* ── 事件绑定 ───────────────────────────── */
 

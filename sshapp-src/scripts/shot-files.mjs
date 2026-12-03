@@ -25,6 +25,7 @@ const CDP_PORT = 9334;
 const DATA_DIR = path.join(os.tmpdir(), `sshapp-files-${Date.now()}`);
 const PROFILE = path.join(os.tmpdir(), `sshapp-chrome-files-${Date.now()}`);
 const UPLOAD_SRC = path.join(os.tmpdir(), `ui-上传-${Date.now()}.txt`);
+const DL_DIR = path.join(os.tmpdir(), 'sshapp-dl');
 const UPLOAD_BODY = '来自浏览器的一次真实上传\n第二行\n';
 
 const results = [];
@@ -107,7 +108,7 @@ async function main() {
     width: 1440, height: 900, deviceScaleFactor: 1, mobile: false,
   });
   // 无头模式下不设这个，点击下载会被静默丢掉
-  await cdp.send('Page.setDownloadBehavior', { behavior: 'allow', downloadPath: path.join(os.tmpdir(), 'sshapp-dl') }).catch(() => {});
+  await cdp.send('Page.setDownloadBehavior', { behavior: 'allow', downloadPath: DL_DIR }).catch(() => {});
 
   await cdp.send('Page.navigate', { url: `http://127.0.0.1:${APP_PORT}/` });
   await cdp.until(`!!document.querySelector('#host-list .host-item')`, 10000);
@@ -202,9 +203,13 @@ async function main() {
   check('选中文件后操作按钮解禁并显示详情', sel.dl === false && /readme\.md/.test(sel.info), sel.info);
 
   await cdp.eval(`document.getElementById('f-download').click()`);
-  await cdp.until(`/完成/.test(document.getElementById('f-transfers').textContent || '')`, 8000);
-  const dlText = await cdp.eval(`document.getElementById('f-transfers').textContent`);
-  check('下载有进度条并走完', /完成/.test(dlText), dlText.trim());
+  // 传输细节归「传输」页签（M2-04），文件面板这里只确认任务真的完成并落盘
+  await cdp.until(`window.TransferQueue.stats.done >= 1`, 10000, 60);
+  await sleep(400);
+  const dlRec = await cdp.eval(`window.TransferQueue.history.find((h) => h.kind === 'down')`);
+  check('下载进入传输队列并完成', dlRec && dlRec.status === 'done', dlRec ? `${dlRec.name}/${dlRec.got}B` : '无记录');
+  check('下载的文件真的落到了本地下载目录',
+    fs.existsSync(path.join(DL_DIR, 'readme.md')), path.join(DL_DIR, 'readme.md'));
 
   // ── 4. 真上传：给隐藏 input 塞文件，等列表刷新 ──
   const { root } = await cdp.send('DOM.getDocument');
@@ -213,7 +218,8 @@ async function main() {
   await cdp.until(`[...document.querySelectorAll('#f-rows tr .flabel')].some((n) => n.textContent === ${JSON.stringify(path.basename(UPLOAD_SRC))})`, 12000);
 
   const uploadName = path.basename(UPLOAD_SRC);
-  const upText = await cdp.eval(`document.getElementById('f-transfers').textContent`);
+  await cdp.until(`window.TransferQueue.history.some((h) => h.kind === 'up' && h.name === ${JSON.stringify(path.basename(UPLOAD_SRC))})`, 15000, 60);
+  const upRec = await cdp.eval(`window.TransferQueue.history.find((h) => h.kind === 'up')`);
   const node = fsdb && (function find() {
     const parts = `${HOME}/${uploadName}`.split('/').filter(Boolean);
     let cur = fsdb.root;
@@ -226,7 +232,7 @@ async function main() {
 
   check('上传后列表出现新文件', true, uploadName);
   check('远端内容与本地文件逐字节一致', node && node.content.toString('utf8') === UPLOAD_BODY, node ? `${node.content.length}B` : '未找到');
-  check('上传进度条走完', /完成/.test(upText), upText.trim());
+  check('上传任务在队列里完成', upRec && upRec.status === 'done', upRec ? upRec.status : '无记录');
 
   shot = await cdp.send('Page.captureScreenshot', { format: 'png' });
   fs.writeFileSync(path.join(ROOT, 'shots', '15-upload.png'), Buffer.from(shot.data, 'base64'));

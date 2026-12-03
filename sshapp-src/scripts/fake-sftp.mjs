@@ -78,9 +78,12 @@ function parentOf(fsdb, abs) {
   return { parent: nodeAt(fsdb, i <= 0 ? '/' : abs.slice(0, i)), name: abs.slice(i + 1) };
 }
 
-export function startFakeSsh(fsdb, { port = 18331 } = {}) {
+export function startFakeSsh(fsdb, { port = 18331, failTimes = {} } = {}) {
   const { private: hostKey } = utils.generateKeyPairSync('ed25519');
   const stats = { sftpChannels: 0, ops: [] };
+  // 故意让某些路径前 N 次 OPEN 失败，用来验证客户端的自动重试。
+  // 真机上"偶发 EIO / 服务器忙"就是这个形状：第一次失败，第二次成功。
+  const failLeft = new Map(Object.entries(failTimes).map(([k, v]) => [k, Number(v) || 0]));
 
   const resolve = (p) => {
     if (!p || p === '.') return HOME;
@@ -216,6 +219,12 @@ export function startFakeSsh(fsdb, { port = 18331 } = {}) {
         srv.on('OPEN', (reqid, p, pflags, attrs) => {
           if (guarded(p)) return deny(reqid);
           const abs = resolve(p);
+          const left = failLeft.get(abs) || 0;
+          if (left > 0) {
+            failLeft.set(abs, left - 1);
+            stats.ops.push(`failopen:${abs}`);
+            return srv.status(reqid, STATUS_CODE.FAILURE);
+          }
           const flags = Number(pflags) || 0;
           const wantWrite = (flags & 0x00000002) !== 0;
           const creat = (flags & 0x00000008) !== 0;
