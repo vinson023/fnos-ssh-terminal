@@ -3,6 +3,7 @@
 import http from 'node:http';
 import path from 'node:path';
 import fsp from 'node:fs/promises';
+import { readFileSync, constants as fsConstants } from 'node:fs';
 import { Transform } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import { once } from 'node:events';
@@ -26,11 +27,20 @@ import { startTunnels, stopTunnels, createTunnel } from './lib/tunnels.js';
 import { collect as collectMonitor } from './lib/monitor.js';
 import { reapSessions } from './lib/reaper.js';
 import { describeSessions } from './lib/sessionview.js';
-import { SftpService } from './lib/sftp.js';
+import { SftpService, normalizeRemotePath } from './lib/sftp.js';
 import { MAX_EDIT_BYTES, createTextFile, readTextFile, writeTextFile } from './lib/editor.js';
 import {
   appendAudit, appendDenied, csvHeader, csvLine, iterateAudit, queryAudit,
 } from './lib/auditlog.js';
+import {
+  HISTORY_DEFAULT, cachedHome, commandOf, completeCommand, completePath, filterQuickForHost,
+  readRemoteHistory, splitTokenAt, isCommandPosition,
+} from './lib/shellkit.js';
+import { readShellEnv } from './lib/shellenv.js';
+import { completeArg } from './lib/complspec.js';
+import {
+  readQuickCommands, writeQuickCommands, sampleQuickCommands,
+} from './lib/quickcmd.js';
 
 const PROTO = 'sshapp.v1';
 /** 单次导出行数上限：CSV 是给人看/给 Excel 开的，再多也不是"导出"该干的事 */
@@ -277,6 +287,24 @@ function resolveIdentity(headers) {
   return { error: 'NO_IDENTITY' };
 }
 
+/**
+ * 审计里的"来源 IP"。经网关的 unix socket 进来时 remoteAddress 是 undefined，
+ * 直接记 null 会让真机审计出现空列——按 网关头 → 对端地址 → 'unix' 依次回退。
+ * 注意：只有在对端本身是 unix socket 时才信 X-Forwarded-For，普通 TCP 连接
+ * 一律用内核给的对端地址，避免有人伪造头把审计指向别处。
+ */
+function clientIpOf(req) {
+  const addr = req?.socket?.remoteAddress || '';
+  if (addr && !addr.startsWith('\\0') && addr !== '::1' && addr !== '127.0.0.1') return addr;
+  const h = req?.headers || {};
+  const xff = String(h['x-forwarded-for'] || '').split(',')[0].trim();
+  if (xff) return xff;
+  const real = String(h['x-real-ip'] || '').trim();
+  if (real) return real;
+  if (addr) return addr;
+  return 'unix';
+}
+
 function requireIdentity(req, res, next) {
   const r = resolveIdentity(req.headers);
   if (r.error === 'BAD_UID') {
@@ -285,7 +313,7 @@ function requireIdentity(req, res, next) {
       event: 'identity_denied',
       reason: 'bad_uid',
       raw: String(req.headers['x-trim-userid'] || '').slice(0, 80),
-      ip: req.socket?.remoteAddress || null,
+      ip: clientIpOf(req),
       path: req.originalUrl,
     });
     return res.status(400).json({ code: 'BAD_UID', message: '用户标识不合法（仅允许字母、数字、下划线与短横线）' });
@@ -294,7 +322,7 @@ function requireIdentity(req, res, next) {
     void auditDenied({
       event: 'identity_denied',
       reason: 'no_identity',
-      ip: req.socket?.remoteAddress || null,
+      ip: clientIpOf(req),
       path: req.originalUrl,
     });
     return res.status(401).json({
@@ -306,12 +334,22 @@ function requireIdentity(req, res, next) {
   next();
 }
 
+const APP_VERSION = (() => {
+  try {
+    return JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8')).version || 'unknown';
+  } catch {
+    return 'unknown';
+  }
+})();
+
 // 健康检查不需要身份（也不返回任何用户数据），便于探活与排障
 app.get(['/api/health', '/app/sshapp/api/health'], (req, res) => {
   res.json({
     ok: true,
     app: 'sshapp',
-    version: '0.1.0-poc',
+    // 版本号只有一处来源：package.json。写死过一次，结果线上跑的是哪个版本
+    // 只能靠翻文件 md5 判断，排障时多绕一大圈。
+    version: APP_VERSION,
     node: process.version,
     platform: PLATFORM,
     proto: PROTO,
@@ -505,6 +543,43 @@ function envBytes(name, fallback) {
 const MAX_UPLOAD_BYTES = envBytes('SFTP_MAX_UPLOAD_BYTES', 2 * 1024 ** 3);
 const MAX_DOWNLOAD_BYTES = envBytes('SFTP_MAX_DOWNLOAD_BYTES', 2 * 1024 ** 3);
 
+/* 「下载到 NAS」的落地位置。
+ *
+ * 默认 /vol1/@appshare/sshapp：@appshare 是 NAS 上各应用的共享目录，
+ * 用户在文件管家/局域网里都能直接看到，不会像应用私有目录那样找不到。
+ * SAVE_ROOT 是允许写的天花板——dir 由前端传，不能让它变成"往 /etc 写文件"的通道。
+ * 开发机（Windows/macOS）没有 /vol1，用 SSHAPP_SAVE_DIR 指到临时目录即可。
+ */
+const SAVE_ROOT = path.resolve(process.env.SSHAPP_SAVE_ROOT || '/vol1/@appshare');
+const SAVE_DIR = path.resolve(process.env.SSHAPP_SAVE_DIR || path.join(SAVE_ROOT, 'sshapp'));
+/* 兜底目录：@appshare 是 root:root 000，子目录得由安装期的特权步骤创建。
+ * 换机器/重装后如果没建成，功能不该整个坏掉——退到应用自己的数据目录，
+ * 前端会把真实路径显示出来（用户仍然看得到文件在哪）。 */
+const SAVE_FALLBACK = path.resolve(process.env.SSHAPP_SAVE_FALLBACK || path.join(DATA_ROOT, 'share'));
+
+function underDir(p, root) {
+  return p === root || p.startsWith(`${root}${path.sep}`);
+}
+
+function checkSaveDir(dir) {
+  const p = path.resolve(String(dir || SAVE_DIR));
+  if (!underDir(p, SAVE_ROOT) && !underDir(p, SAVE_FALLBACK)) {
+    throw new SshError('BAD_REQUEST', `保存目录必须在 ${SAVE_ROOT} 下`, { dir: p });
+  }
+  return p;
+}
+
+/** 能建目录 + 能写，才算可用；不存在也要试着建（首次下载时自动创建）。 */
+async function canWriteDir(dir) {
+  try {
+    await fsp.mkdir(dir, { recursive: true });
+    await fsp.access(dir, fsConstants.W_OK);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 function fmtBytes(n) {
   const v = Number(n) || 0;
   if (v < 1024) return `${v} B`;
@@ -572,8 +647,9 @@ async function sftpOf(ctx, sessionId) {
 
 // 主目录：前端拿到绝对路径后再开始翻目录，避免各服务器对 `.` / `~` 解释不一
 app.get(['/api/sftp/home', '/app/sshapp/api/sftp/home'], ah(async (req, res) => {
-  const { svc } = await sftpOf(ctxFor(req.uid), req.query.sessionId);
-  const home = await svc.realpath('.');
+  const { session, svc } = await sftpOf(ctxFor(req.uid), req.query.sessionId);
+  // P2-J：同一个会话的 home 不变，缓存起来供补全与文件面板共用
+  const home = await cachedHome(session, svc);
   res.json({ home });
 }));
 
@@ -815,6 +891,128 @@ app.post(['/api/sftp/upload', '/app/sshapp/api/sftp/upload'], ah(async (req, res
   res.json({ ok: true, path: remote, size: written });
 }));
 
+/* ── 服务端复制：把 NAS 上已有的文件/目录复制到目标目录 ──
+ *
+ * 「上传」的第二种来源。和 upload 的区别只有一个：字节不经过浏览器。
+ * NAS 上一份 20GB 的目录，走"下载再上传"要在 NAS↔电脑之间跑 40GB，
+ * 而这里只是一次本地读写。
+ *
+ * 响应是 NDJSON（一行一个事件）而不是一次性 JSON：复制可能要跑几分钟，
+ * 中间必须有进度。校验失败发生在写第一行之前，所以那些错误仍然是正常的
+ * JSON + 状态码，前端按老办法处理。
+ */
+app.post(['/api/sftp/copy', '/app/sshapp/api/sftp/copy'], ah(async (req, res) => {
+  const ctx = ctxFor(req.uid);
+  const b = req.body || {};
+  const { svc } = await sftpOf(ctx, b.sessionId);
+
+  const ac = new AbortController();
+  res.on('close', () => {
+    // 浏览器取消/关页面：把远端的两条流也停掉，别让它在后台把盘写满
+    if (!res.writableEnded) ac.abort();
+  });
+
+  let streamed = false;
+  const emit = (obj) => {
+    if (res.writableEnded || res.destroyed) return;
+    if (!streamed) {
+      streamed = true;
+      res.writeHead(200, {
+        'Content-Type': 'application/x-ndjson; charset=utf-8',
+        'Cache-Control': 'no-store',
+        'X-Content-Type-Options': 'nosniff',
+      });
+    }
+    res.write(`${JSON.stringify(obj)}\n`);
+  };
+
+  let lastTick = 0;
+  try {
+    const r = await svc.copyRemote(b.from, b.toDir, {
+      overwrite: b.overwrite === true,
+      signal: ac.signal,
+      onPlan: (plan) => emit({ type: 'plan', ...plan }),
+      onProgress: (got, total) => {
+        const now = Date.now();
+        if (now - lastTick < 120) return;
+        lastTick = now;
+        emit({ type: 'progress', got, total });
+      },
+    });
+    emit({ type: 'done', ...r });
+    res.end();
+    await audit(ctx, { event: 'sftp_copy', sessionId: b.sessionId, from: r.from, to: r.path, bytes: r.bytes });
+  } catch (e) {
+    // 还没写头 → 交给统一错误处理（正常 JSON）；已经流式输出了 → 用一行事件收尾
+    if (!streamed) throw e;
+    emit({ type: 'error', code: e?.code || 'SFTP_FAILED', message: e?.message || '复制失败' });
+    res.end();
+  }
+}));
+
+/* ── 下载到 NAS：远端 → 服务端本地磁盘，字节不经过浏览器 ──
+ *
+ * 和上面的「下载」是同一个读流，只是落点不同：这条路给用户一个**确定的
+ * 绝对路径**（前端会把它写进传输记录），也不会被浏览器标签页的内存上限卡住。
+ */
+
+app.get(['/api/sftp/save-dir', '/app/sshapp/api/sftp/save-dir'], ah(async (req, res) => {
+  // 不知道能不能写就去试一次：前端拿到的一定是"现在真的能落盘"的目录
+  const writable = await canWriteDir(SAVE_DIR);
+  const dir = writable ? SAVE_DIR : SAVE_FALLBACK;
+  if (!writable) await canWriteDir(SAVE_FALLBACK);
+  res.json({ dir, preferred: SAVE_DIR, root: SAVE_ROOT, writable, exists: writable });
+}));
+
+app.post(['/api/sftp/save-to-nas', '/app/sshapp/api/sftp/save-to-nas'], ah(async (req, res) => {
+  const ctx = ctxFor(req.uid);
+  const b = req.body || {};
+  const { svc } = await sftpOf(ctx, b.sessionId);
+  const dir = checkSaveDir(b.dir);
+
+  const ac = new AbortController();
+  res.on('close', () => {
+    // 关页面/取消：远端读流与本地写流都要停，别留一个半截文件
+    if (!res.writableEnded) ac.abort();
+  });
+
+  let streamed = false;
+  const emit = (obj) => {
+    if (res.writableEnded || res.destroyed) return;
+    if (!streamed) {
+      streamed = true;
+      res.writeHead(200, {
+        'Content-Type': 'application/x-ndjson; charset=utf-8',
+        'Cache-Control': 'no-store',
+        'X-Content-Type-Options': 'nosniff',
+      });
+    }
+    res.write(`${JSON.stringify(obj)}\n`);
+  };
+
+  let lastTick = 0;
+  try {
+    const r = await svc.saveToLocal(dir, b.path, {
+      overwrite: b.overwrite === true,
+      signal: ac.signal,
+      onPlan: (plan) => emit({ type: 'plan', ...plan }),
+      onProgress: (got, total) => {
+        const now = Date.now();
+        if (now - lastTick < 120) return;
+        lastTick = now;
+        emit({ type: 'progress', got, total });
+      },
+    });
+    emit({ type: 'done', ...r });
+    res.end();
+    await audit(ctx, { event: 'sftp_save_nas', sessionId: b.sessionId, from: r.from, to: r.path, bytes: r.bytes });
+  } catch (e) {
+    if (!streamed) throw e;
+    emit({ type: 'error', code: e?.code || 'SFTP_SAVE_FAILED', message: e?.message || '保存失败' });
+    res.end();
+  }
+}));
+
 /* ───────────────────────── 隧道运行态（M3-04） ─────────────────────────
  *
  * 隧道跟着会话活：会话没了，隧道就没了。所以接口都以 sessionId 为入口，
@@ -969,6 +1167,191 @@ app.get(['/api/audit/export', '/app/sshapp/api/audit/export'], ah(async (req, re
 }));
 
 
+/* ───────────────────────── 命令输入框 / 快捷命令 ─────────────────────────
+ *
+ * 命令是往 PTY 里写字节，不是"执行 API"：这里没有 shell 解析，也不该有。
+ * 补全只回答"有哪些候选"，拼接由前端做——后端拼错一个引号，用户就得重敲。
+ */
+
+// 向指定会话写输入。WS 的 input 帧只能写"自己当前那条通道"，多会话/快捷命令
+// 需要一个服务端入口，否则只能把页面切过去再发。
+app.post(['/api/sessions/:id/input', '/app/sshapp/api/sessions/:id/input'], ah(async (req, res) => {
+  const ctx = ctxFor(req.uid);
+  const s = ctx.sessions.get(req.params.id);
+  if (!s || s.closed) {
+    noteForeignSession(ctx, req.params.id, 'session_input');
+    return res.status(404).json({ code: 'SESSION_NOT_FOUND', message: '会话不存在或已结束，请重新连接主机' });
+  }
+  const data = String(req.body?.data ?? '');
+  const bytes = Buffer.byteLength(data, 'utf8');
+  if (!bytes) return res.status(400).json({ code: 'BAD_REQUEST', message: 'data 不能为空' });
+  if (bytes > 64 * 1024) {
+    return res.status(413).json({ code: 'TOO_LARGE', message: '单次写入不能超过 64KB' });
+  }
+  s.write(Buffer.from(data, 'utf8'));
+  await audit(ctx, {
+    event: 'session_input', sessionId: s.id, bytes, source: String(req.body?.source || 'api').slice(0, 20),
+  });
+  res.json({ ok: true, bytes });
+}));
+
+// 远端历史：~/.bash_history 最近 N 条（新→旧）。读不到就当没有，不报错。
+app.get(['/api/shell/history', '/app/sshapp/api/shell/history'], ah(async (req, res) => {
+  const { session, svc } = await sftpOf(ctxFor(req.uid), req.query.sessionId);
+  const limit = Number(req.query.limit) || HISTORY_DEFAULT;
+  const home = await cachedHome(session, svc);
+  const r = await readRemoteHistory(svc, limit, { home });
+  res.json(r);
+}));
+
+/* ── 补全（M3-02 / P1 / P2）────────────────────────────────────── */
+
+/**
+ * P2-G：远端 shell 环境（PATH 字面量 / alias / 函数名）按会话缓存。
+ * rc 文件不会每分钟变一次，10 分钟足够；并发请求复用同一个 in-flight promise，
+ * 避免连按 Tab 时同时读十份 rc。
+ */
+const SHELL_ENV_MS = 10 * 60 * 1000;
+async function sessionShellEnv(session, svc, home) {
+  const now = Date.now();
+  const cur = session.envCache;
+  if (cur?.value && now - cur.at < SHELL_ENV_MS) return cur.value;
+  if (cur?.pending) return cur.pending;
+  const pending = readShellEnv(svc, home)
+    .catch(() => ({ paths: [], aliases: new Map(), functions: [], files: [] }))
+    .then((v) => {
+      session.envCache = { at: Date.now(), value: v, pending: null };
+      return v;
+    });
+  session.envCache = { at: cur?.at || 0, value: cur?.value || null, pending };
+  return pending;
+}
+
+/**
+ * P2-J：补全审计节流。一次 Tab 一条会把审计日志淹掉（连按十次就是十条），
+ * 所以同一会话 30 秒内只落一条，期间的次数累加到下一条的 `repeat` 上。
+ *
+ * 记录里**只写目录与候选数，不写 line / token**：补全内容里可能有密码、
+ * 私钥路径、内部主机名，审计要的是"谁在什么时候补了哪个目录"。
+ */
+const COMPLETE_AUDIT_MS = 30 * 1000;
+function completeAuditGate(session) {
+  const now = Date.now();
+  const g = session.auditGate || (session.auditGate = { at: 0, repeat: 0 });
+  if (now - g.at < COMPLETE_AUDIT_MS) {
+    g.repeat += 1;
+    return null;
+  }
+  const repeat = g.repeat;
+  g.at = now;
+  g.repeat = 0;
+  return { repeat };
+}
+
+// 补全：命令位补命令名，参数位补子命令/选项/路径。返回候选与替换区间，不返回"拼好的整行"。
+//
+// GET 保持向后兼容（不带历史/快捷命令）；前端用 POST 把本地历史一并带上：
+// 历史的最新一条往往是刚在 PTY 里发出去的，远端 .bash_history 还没落盘，
+// 只有浏览器知道。快捷命令与 shell 环境都由服务端读，避免和页签状态耦合。
+async function completeHandler(req, res) {
+  const ctx = ctxFor(req.uid);
+  const isPost = req.method === 'POST';
+  const src = isPost && req.body && typeof req.body === 'object' ? req.body : req.query;
+  const { session, svc } = await sftpOf(ctx, src.sessionId);
+  const line = String(src.line || '').slice(0, 4096);
+  // cursor 由前端给（输入框的 selectionStart）。缺失/非法时 splitTokenAt 退化为行尾，
+  // 所以不带 cursor 的旧调用方行为完全不变。
+  const cursor = src.cursor === undefined || src.cursor === '' ? undefined : Number(src.cursor);
+  const { head, token, start, end } = splitTokenAt(line, cursor);
+  // P2-J：realpath 按会话缓存，连按 Tab 不再每次都多打一次 SFTP 往返
+  const home = await cachedHome(session, svc);
+  // P1-D：相对路径的基准目录。前端通过 OSC 7 / 输入框发出的 cd 跟踪，
+  // 这里是**不可信输入**：必须是规范化绝对路径，否则一律退回 home。
+  // 远端路径本身不是权限边界（用户在该机器上就有 shell），但词法校验能挡住
+  // 越界 `..`、控制字符与畸形路径，避免补全请求被当成任意路径探测器。
+  const cwdRaw = String(src.cwd || '').slice(0, 4096);
+  let cwd = null;
+  if (cwdRaw) {
+    try {
+      const n = normalizeRemotePath(cwdRaw);
+      if (n.startsWith('/')) cwd = n;
+    } catch { /* 非法 cwd 静默退回 home */ }
+  }
+  const commandPos = isCommandPosition(head);
+  const { name: cmdName, index: cmdIndex } = commandOf(head);
+  // 当前 token 是命令之后的第几个参数（`git ` → 1，`git log ` → 2）；
+  // cmdIndex 让 `sudo git ` 也算成第一个参数。
+  const headWords = head.trim() ? head.trim().split(/\s+/).length : 0;
+  const argIndex = headWords - cmdIndex;
+  // #8：输入即预览。auto 请求绝不为它自己发起目录扫描——路径只读会话里
+  // 显式 Tab 列过的目录缓存，未命中就静默返回 skip；命令表允许加载一次
+  // （有 in-flight 复用 + 5 分钟缓存），否则预览永远没有内容。
+  const auto = src.auto === true || src.auto === '1' || src.auto === 'true';
+  if (!session.completeDirs) session.completeDirs = new Map();
+
+  let out;
+  if (token.includes('/') || token.startsWith('~')) {
+    // 带 / 或 ~ 的一律按路径，避免 ./configure 去查命令表
+    out = await completePath(svc, token, home, cwd, { dirCache: session.completeDirs, auto });
+  } else if (commandPos) {
+    // 命令表必须按会话隔离：同一用户同时连 A、B 两台主机时，
+    // 挂在 ctx（per-uid）上会让 B 在缓存期内一直用 A 的 PATH 扫描结果。
+    if (!session.cmdCache) session.cmdCache = { at: 0, list: null };
+    // 历史由前端带上来（最多 400 行，内核自己再夹一次）；快捷命令用户级，
+    // 读失败就当没有——补全不能因为一个坏 JSON 整个不可用。
+    let quick = [];
+    try { quick = (await readQuickCommands(ctx.files.quickcmd)).commands; } catch { /* 忽略 */ }
+    // #18：只给这台机器准备的快捷命令不进它的候选池（列表页仍然全显示）
+    quick = filterQuickForHost(quick, session.hostId);
+    const env = await sessionShellEnv(session, svc, home);
+    out = await completeCommand(svc, token, session.cmdCache, {
+      history: isPost && Array.isArray(req.body?.history) ? req.body.history : [],
+      quick,
+      env,
+    });
+  } else {
+    // P2-G：参数位先试子命令 / 选项（`git com` → commit、`git --ver` → --version），
+    // 表里没有这个命令或没命中，再按路径补—— `cat <Tab>` 仍然列目录。
+    out = completeArg(cmdName, argIndex, token)
+      || await completePath(svc, token, home, cwd, { dirCache: session.completeDirs, auto });
+  }
+
+  // 自动预览是"每敲几个字符一次"的高频动作，记进去只会把真正想看的 Tab 淹掉
+  const gate = auto ? null : completeAuditGate(session);
+  if (gate) {
+    await audit(ctx, {
+      event: 'shell_complete',
+      sessionId: session.id,
+      kind: out.kind,
+      dir: out.dir || null,
+      items: (out.items || []).length,
+      truncated: !!out.truncated,
+      ...(gate.repeat ? { repeat: gate.repeat } : {}),
+      ...(out.env ? { envFiles: out.env.files, envAliases: out.env.aliases } : {}),
+    });
+  }
+  res.json({ token, head, start, end, cwd: cwd || home, auto, ...out });
+}
+
+app.get(['/api/shell/complete', '/app/sshapp/api/shell/complete'], ah(completeHandler));
+app.post(['/api/shell/complete', '/app/sshapp/api/shell/complete'], ah(completeHandler));
+
+app.get(['/api/quickcommands', '/app/sshapp/api/quickcommands'], ah(async (req, res) => {
+  const ctx = ctxFor(req.uid);
+  const db = await readQuickCommands(ctx.files.quickcmd);
+  const empty = db.commands.length === 0;
+  // 空列表给一份示例：空白页签不如五条能直接点的东西
+  res.json({ ...(empty ? sampleQuickCommands() : db), seeded: empty });
+}));
+
+app.put(['/api/quickcommands', '/app/sshapp/api/quickcommands'], ah(async (req, res) => {
+  const ctx = ctxFor(req.uid);
+  const body = req.body && typeof req.body === 'object' ? req.body : {};
+  const db = await writeQuickCommands(ctx.files.quickcmd, body);
+  await audit(ctx, { event: 'quickcommands_saved', commands: db.commands.length, groups: db.groups.length });
+  res.json(db);
+}));
+
 // 静态资源：同时支持根路径与网关前缀
 for (const prefix of ['/', '/app/sshapp/']) {
   app.use(prefix, express.static(WEB_ROOT, { index: 'index.html', fallthrough: true }));
@@ -1020,6 +1403,7 @@ server.on('upgrade', (req, socket, head) => {
     ws.uid = ident.uid;
     ws.anon = !!ident.anon;
     ws.username = req.headers['x-trim-username'] || '';
+    ws.clientIp = clientIpOf(req);
     wss.emit('connection', ws, req);
   });
 });
@@ -1105,7 +1489,7 @@ wss.on('connection', (ws) => {
   const heartbeat = setInterval(() => {
     const now = Date.now();
     if (now - ws.lastPong > RUNTIME.session.pongTimeoutMs) {
-      log('ws heartbeat timeout', ws.uid, ws._socket?.remoteAddress || '');
+      log('ws heartbeat timeout', ws.uid, ws.clientIp || '');
       try {
         ws.terminate();
       } catch {
@@ -1197,7 +1581,7 @@ wss.on('connection', (ws) => {
             hostId: d.hostId || null,
             host: rec?.host || d.host || null,
             port: rec?.port || null,
-            ip: ws._socket?.remoteAddress || null,
+            ip: ws.clientIp || clientIpOf(ws._socket) || null,
             fingerprint: e.extra?.fingerprint || null,
             previous: e.extra?.previous || null,
           });
@@ -1407,7 +1791,7 @@ async function doOpen(ws, ctx, d) {
   sessionOwner.set(session.id, ctx.uid);
   session.view = ws;
   session.detachedAt = null;
-  session.remoteIp = ws._socket?.remoteAddress || null;
+  session.remoteIp = ws.clientIp || null;
   if (d.trust === true) {
     void audit(ctx, {
       event: 'hostkey_trusted',

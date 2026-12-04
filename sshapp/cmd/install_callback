@@ -1,4 +1,17 @@
 #!/bin/bash
 # 安装后调用
-# 当前版本无需特权准备，直接返回成功。
+#
+# 「下载到 NAS」的默认落点是 /vol1/@appshare/sshapp。@appshare 本身是 root:root 000，
+# 各应用在自己的子目录里放共享文件（属主是该应用用户），所以这一步必须由 root
+# 建目录 + 改属主；应用以 sshapp 用户跑，自己 mkdir 一定是 EACCES。
+set -u
+# 回调是否被调用、以什么身份调用：排障时只看这一行
+echo "[$(date '+%F %T')] $(basename "$0") uid=$(id -u)" >> /tmp/sshapp-cb.log 2>/dev/null || true
+
+SHARE=/vol1/@appshare/sshapp
+mkdir -p "$SHARE" 2>/dev/null || true
+# 用户/组名取自 config/privilege；装到一半用户还没建好时退化成只改组
+chown sshapp:sshapp "$SHARE" 2>/dev/null || chown sshapp "$SHARE" 2>/dev/null || true
+chmod 770 "$SHARE" 2>/dev/null || true
+
 exit 0

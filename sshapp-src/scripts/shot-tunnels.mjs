@@ -197,12 +197,30 @@ async function main() {
   check('复制命令能带出端口与目标', true);
 
   /* ── 真连一次：连接数与上下行必须动 ── */
-  const p1 = await probe(portA, 'hello-tunnel-ui');
+  const held = net.connect(portA, '127.0.0.1');
+  held.on('error', () => {});
+  await new Promise((resolve, reject) => { held.once('connect', resolve); held.once('error', reject); });
+  held.write('hello-tunnel-ui');
+  const p1 = await new Promise((resolve) => {
+    const chunks = [];
+    const timer = setTimeout(() => resolve({ ok: false, got: chunks.join('') }), 2500);
+    held.on('data', (c) => {
+      chunks.push(c);
+      if (chunks.join('').length >= 'hello-tunnel-ui'.length) {
+        clearTimeout(timer);
+        resolve({ ok: true, got: chunks.join('') });
+      }
+    });
+  });
   check('隧道端口在页面之外也能连（真转发）', p1.ok && p1.got === 'hello-tunnel-ui', p1.got);
+  // 探针不能立刻关：.tn-num 显示的是"当前连接数"，不是累计连接数。
+  // 让这条连接一直活着，页面才有机会刷出 1。
   const live = await cdp.until(`${rowOf('c1')}.querySelector('.tn-num').textContent === '1'`, 4000).then(() => true).catch(() => false);
   check('页面上的连接数变成 1', live, await cdp.eval(`${rowOf('c1')}.querySelector('.tn-num').textContent`));
+  await cdp.until(`(() => { const n = [...${rowOf('c1')}.querySelectorAll('.tn-num')].map((x) => x.textContent); return n[1] !== '0 B' && n[2] !== '0 B'; })()`, 4000).catch(() => false);
   const bytes = await cdp.eval(`[...${rowOf('c1')}.querySelectorAll('.tn-num')].map((n) => n.textContent)`);
   check('上行 / 下行有读数', bytes[1] !== '0 B' && bytes[2] !== '0 B', bytes.join(' | '));
+  held.destroy();
   check('状态列显示运行时长', /运行中 · /.test(await cdp.eval(`${rowOf('c1')}.querySelector('.tn-text').textContent`)),
     await cdp.eval(`${rowOf('c1')}.querySelector('.tn-text').textContent`));
 

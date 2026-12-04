@@ -21,32 +21,87 @@ const state = {
   pendingAttach: null,
   sessTimer: null,
   tab: 'hosts',
+  // P1-D：命令输入框的相对路径基准。来源优先级：远端 shell 的 OSC 7 >
+  // 输入框自己发出的 cd > 家目录（后端 realpath('.') 兜底）。
+  cwd: null,
 };
 
 // 文件面板只在本次页面加载后自动展开一次，之后尊重用户自己的选择
 let filesAutoOpened = false;
 
 /* ── 终端 ─────────────────────────────────── */const term = new Terminal({
-  fontFamily: 'ui-monospace, SFMono-Regular, Menlo, Consolas, monospace',
-  fontSize: 13,
+  fontFamily: 'Consolas, "Cascadia Mono", ui-monospace, SFMono-Regular, Menlo, "Courier New", monospace',
+  fontSize: 14,
   cursorBlink: true,
-  theme: { background: '#1e1e1e', foreground: '#d4d4d4' },
+  // FinalShell 用纯黑底 + 浅灰前景；对比度比 #1e1e1e 更接近原生控制台
+  theme: { background: '#000000', foreground: '#d8d8d8', cursor: '#ffffff' },
 });
 const fit = new FitAddon.FitAddon();
 term.loadAddon(fit);
 term.open($('term'));
+
+/* OSC 7（shell 集成）：不少 shell 配了 PROMPT_COMMAND 后会在每次出提示符时
+ * 发 `ESC ] 7 ; file://<host>/<cwd> BEL`。这是唯一能跟随「用户在终端里
+ * 直接敲的 cd」的非侵入途径（不执行 pwd、不改用户 shell 配置）。
+ *
+ * 不用 xterm.registerOscHandler：随包 vendor 的 Terminal 实例没暴露这个 API，
+ * 而且 WS 帧可能正好把 OSC 序列切成两半。所以在写入 xterm 之前统一扫描、
+ * 消费并剥离，跨版本可靠，也顺手处理跨帧拼接。没配 OSC 7 的主机自动
+ * 退化为「输入框 cd 跟踪 + 家目录兜底」。
+ */
+let oscPend = '';
+function applyOsc7(payload) {
+  const m = /^file:\/\/[^/]*(\/.*)$/.exec(String(payload || ''));
+  if (!m) return;
+  let p = m[1];
+  try { p = decodeURIComponent(p); } catch { /* 非法转义按原文 */ }
+  if (!p.startsWith('/')) return;
+  state.cwd = p;
+  window.CmdInput?.setCwd?.(p);
+}
+
+/** 把远端输出写入 xterm；顺带消费 OSC 7，序列本身不进显示缓冲。 */
+function writeTerm(data) {
+  let s = oscPend + String(data ?? '');
+  oscPend = '';
+  let out = '';
+  let i = 0;
+  while (i < s.length) {
+    const j = s.indexOf('\x1b]7;', i);
+    if (j < 0) { out += s.slice(i); break; }
+    out += s.slice(i, j);
+    const bel = s.indexOf('\x07', j + 4);
+    const st = s.indexOf('\x1b\\', j + 4);
+    let end = -1;
+    let len = 0;
+    if (bel >= 0 && (st < 0 || bel < st)) { end = bel; len = 1; }
+    else if (st >= 0) { end = st; len = 2; }
+    if (end < 0) {
+      // 序列被 WS 帧切开，留到下一帧；异常长尾不能无限攒着
+      oscPend = s.slice(j);
+      if (oscPend.length > 8192) { out += oscPend; oscPend = ''; }
+      break;
+    }
+    applyOsc7(s.slice(j + 4, end));
+    i = end + len;
+  }
+  if (out) term.write(out);
+}
 
 function doFit() {
   try {
     fit.fit();
   } catch { /* 容器未布局 */ }
 }
-window.addEventListener('resize', () => {
+
+/** 容器尺寸变化后重算终端并把新行列数告诉 PTY。软键盘、抽屉、旋转都会走这里。 */
+function refitTerminal() {
   doFit();
   if (state.sessionId && state.ws?.readyState === WebSocket.OPEN) {
     send('resize', { sessionId: state.sessionId, cols: term.cols, rows: term.rows });
   }
-});
+}
+window.addEventListener('resize', refitTerminal);
 
 term.onData((data) => {
   if (!state.sessionId) return;
@@ -77,6 +132,56 @@ function send(t, d = {}) {
     state.ws.send(JSON.stringify({ t, d }));
   }
 }
+
+/* ── 给"命令输入框 / 快捷命令"用的桥 ─────────────
+ * 它们不直接碰 ws：向终端写字节的路径只留这一条，将来换协议只改这里。
+ * 发到别的会话走 REST（服务端只允许当前视图的 ws 写自己那条通道）。
+ */
+window.SshBridge = {
+  current: () => state.sessionId,
+  host: () => state.current,
+  hosts: () => state.hosts || [],
+  sessions: () => state.sessions || [],
+  /** P1-D：当前工作目录（OSC 7 / 输入框 cd 跟踪；null = 用家目录） */
+  cwd: () => state.cwd,
+  setCwd(p) {
+    state.cwd = p && String(p).startsWith('/') ? String(p) : null;
+    window.CmdInput?.setCwd?.(state.cwd);
+  },
+  /** @returns {Promise<boolean>} 是否写成功 */
+  input(text, sessionId) {
+    const sid = sessionId || state.sessionId;
+    const data = String(text ?? '');
+    if (!sid || !data) return Promise.resolve(false);
+    if (sid === state.sessionId && state.ws?.readyState === WebSocket.OPEN) {
+      send('input', { sessionId: sid, data: mapKeys(data) });
+      return Promise.resolve(true);
+    }
+    return fetch(`${BASE}api/sessions/${encodeURIComponent(sid)}/input`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ data }),
+    }).then((r) => r.ok).catch(() => false);
+  },
+  /** 在终端里留一行提示（不打断输出流） */
+  note(msg, color = 36) {
+    term.writeln(`\r\n\x1b[${color}m${msg}\x1b[0m`);
+  },
+  /** 把一段服务端输出喂进终端（回放 / 本地验证用；统一走 OSC 7 提取） */
+  feed(data) { writeTerm(data); },
+  /** 终端当前缓冲区的纯文本：给无头验证与"复制全部输出"用 */
+  termText() {
+    const b = term.buffer.active;
+    const out = [];
+    for (let i = 0; i < b.length; i += 1) out.push(b.getLine(i)?.translateToString(true) ?? '');
+    return out.join('\n');
+  },
+  /** 终端当前行列数：布局拖动/移动端适配的验证要能读到真实值 */
+  size: () => ({ cols: term.cols, rows: term.rows }),
+  /** 移动端可视口/软键盘变化后由 mobile.js 调用 */
+  refit: refitTerminal,
+  focus: () => term.focus(),
+};
 
 function connect() {
   setStatus('pending', '连接服务端…');
@@ -135,17 +240,20 @@ function handle(t, d) {
       loadSessions().catch(() => {});
       break;
     case 'output':
-      if (d.sessionId === state.sessionId) term.write(d.data);
+      if (d.sessionId === state.sessionId) writeTerm(d.data);
       break;
     case 'exit':
       if (d.sessionId === state.sessionId) {
         state.sessionId = null;
+        state.cwd = null;
         resetMonitor();
         setStatus('fail', `会话已结束（code ${d.code ?? 0}）`);
         $('btn-reconnect').hidden = false;
         $('btn-close').hidden = true;
         window.FilesPanel?.onSessionGone();
         window.TunnelsPanel?.onSessionGone();
+        window.CmdInput?.onSessionGone();
+        window.QuickCmd?.onSessionGone();
         state.tunnelSeen = new Set();
       }
       loadSessions().catch(() => {});
@@ -208,8 +316,15 @@ function setBar(id, valId, ratio, text) {
   const bar = $(id);
   const pct = Math.max(0, Math.min(100, ratio * 100));
   bar.style.width = `${pct}%`;
-  bar.className = pct >= 90 ? 'crit' : pct >= 70 ? 'warn' : '';
-  $(valId).textContent = text;
+  // 保留配色类（内存橙 / 磁盘蓝），状态类单独叠上去
+  const tint = id === 'bar-mem' ? 'c-mem' : id === 'bar-disk' ? 'c-disk' : '';
+  bar.className = [tint, pct >= 90 ? 'crit' : pct >= 70 ? 'warn' : ''].filter(Boolean).join(' ');
+  const val = $(valId);
+  val.textContent = text;
+  // 内存/磁盘额外给一个百分比（FinalShell 的信息块就是这么排的）；
+  // CPU 的 text 本身已经是百分比，不再重复。
+  if (valId !== 'val-cpu' && text !== '—') val.dataset.pct = `${Math.round(pct)}%`;
+  else delete val.dataset.pct;
 }
 
 function renderMonitor(d) {
@@ -252,8 +367,9 @@ function resetMonitor() {
   $('val-load').textContent = '—';
   for (const [b, v] of [['bar-cpu', 'val-cpu'], ['bar-mem', 'val-mem'], ['bar-disk', 'val-disk']]) {
     $(b).style.width = '0%';
-    $(b).className = '';
+    $(b).className = b === 'bar-mem' ? 'c-mem' : b === 'bar-disk' ? 'c-disk' : '';
     $(v).textContent = '—';
+    delete $(v).dataset.pct;
   }
 }
 
@@ -288,11 +404,12 @@ function onTunnelsStarted(list) {
 function onSessionReady(d, replay) {
   state.sessionId = d.sessionId;
   state.pendingAttach = null;
+  state.cwd = null;                 // 新会话不继承上一个主机的工作目录
   state.tunnelSeen = new Set();
   if (replay) {
     // 回放缓冲有上限，超了就只留最近一段；不提示的话用户会以为中间输出丢了
     if (d.truncated) term.writeln('\x1b[33m[续接] 历史输出超过缓冲上限，仅显示最近一段\x1b[0m');
-    term.write(replay);
+    writeTerm(replay);
   }
   setStatus('ok', replay ? '已续接' : '已连接');
   $('btn-reconnect').hidden = true;
@@ -313,6 +430,10 @@ function onSessionReady(d, replay) {
   // 否则 220px 的面板只有三行，用户根本注意不到这个功能存在。
   window.FilesPanel?.setSession(d.sessionId);
   window.TunnelsPanel?.setSession(d.sessionId);
+  window.CmdInput?.setSession(d.sessionId, state.current);
+  // 续接时回放缓冲里可能带 OSC 7，setSession 会重置输入框的 cwd，这里补回来
+  if (state.cwd) window.CmdInput?.setCwd?.(state.cwd);
+  window.QuickCmd?.setSession(d.sessionId, state.current);
   if (!filesAutoOpened) {
     filesAutoOpened = true;
     window.FilesPanel?.setExpanded(true);
@@ -390,7 +511,7 @@ function renderHosts() {
         <span class="host-name"></span>
         <span class="host-addr"></span>
       </span>
-      <button class="host-edit" type="button" title="编辑连接">✎</button>`;
+      <button class="host-edit" type="button" title="编辑连接" aria-label="编辑连接"><i class="ico i-edit"></i></button>`;
     el.querySelector('.host-name').textContent = h.name || `${h.username}@${h.host}`;
     // IPv6 字面量含冒号，必须加方括号，否则和 :port 糊在一起无法区分
     const addr = h.host.includes(':') ? `[${h.host}]` : h.host;
@@ -565,8 +686,9 @@ function setTab(name) {
   const isHosts = name === 'hosts';
   $('host-list').classList.toggle('hidden', !isHosts);
   $('session-list').classList.toggle('hidden', isHosts);
-  // 会话页签下「添加主机」没有意义，收起避免误点
+  // 会话页签下「添加主机」没有意义，整条底栏一起收起，避免留一条空灰带
   $('btn-add-host').hidden = !isHosts;
+  document.querySelector('.sessions-foot').hidden = !isHosts;
   if (isHosts) stopSessTimer();
   else {
     loadSessions().catch(() => {});
@@ -849,6 +971,9 @@ function confirmDialog(title, body, okText = '确定') {
   });
 }
 
+// 面板脚本（快捷命令等）也要能弹同一个确认框，避免各写一套
+window.askConfirm = (title, body, okText) => confirmDialog(title, body, okText);
+
 function settleConfirm(ok) {
   $('confirm-modal').hidden = true;
   const r = confirmResolve;
@@ -1002,6 +1127,52 @@ $('btn-close').onclick = () => {
 
 $('btn-reconnect').onclick = () => {
   if (state.current) openHost(state.current.id, true);
+};
+
+/* ── 左侧信息面板：系统信息 / 连接信息（FinalShell 式页签） ── */
+function setMonitorTab(name) {
+  document.querySelectorAll('.m-tab').forEach((b) => {
+    const on = b.dataset.mtab === name;
+    b.classList.toggle('is-active', on);
+    b.setAttribute('aria-selected', on ? 'true' : 'false');
+  });
+  document.querySelectorAll('.m-pane').forEach((p) => {
+    const on = p.dataset.mpane === name;
+    p.classList.toggle('is-active', on);
+    p.hidden = !on;
+  });
+}
+document.querySelectorAll('.m-tab').forEach((b) => {
+  b.onclick = () => setMonitorTab(b.dataset.mtab);
+});
+
+/* 复制 IP：非安全上下文（http + IP）拿不到 clipboard API，退回 execCommand */
+function copyPlainText(text) {
+  if (navigator.clipboard?.writeText) return navigator.clipboard.writeText(text);
+  return new Promise((resolve, reject) => {
+    const ta = document.createElement('textarea');
+    ta.value = text;
+    ta.setAttribute('readonly', '');
+    ta.style.cssText = 'position:fixed;left:-9999px;top:0';
+    document.body.appendChild(ta);
+    ta.select();
+    try { document.execCommand('copy'); resolve(); } catch (e) { reject(e); }
+    ta.remove();
+  });
+}
+
+$('m-copy').onclick = async () => {
+  const text = ($('m-ip').textContent || '').trim();
+  if (!text || text === '—') return;
+  const btn = $('m-copy');
+  const label = btn.textContent;
+  try {
+    await copyPlainText(text);
+    btn.textContent = '已复制';
+  } catch {
+    btn.textContent = '复制失败';
+  }
+  setTimeout(() => { btn.textContent = label; }, 1200);
 };
 
 /* ── 页签（会话 / 主机） ──────────────────── */

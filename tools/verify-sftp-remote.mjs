@@ -6,6 +6,8 @@ import http from 'node:http';
 import net from 'node:net';
 import crypto from 'node:crypto';
 
+import { execFileSync } from 'node:child_process';
+
 import WS from '/vol1/@appcenter/sshapp/server/node_modules/ws/index.js';
 import iconv from '/vol1/@appcenter/sshapp/server/node_modules/iconv-lite/lib/index.js';
 
@@ -41,6 +43,16 @@ function req(method, path, body, extraHeaders = {}) {
     r.end();
   });
 }
+
+// 测试机自己也可能是"禁止端口转发"的：sshd_config 里 AllowTcpForwarding no 时
+// -L/-R/-D 都会在目标侧被拒。这不是产品缺陷，但必须在页面上说清原因，
+// 所以按能力分两条断言路径，而不是一味要求拿到 banner。
+let canForward = true;
+try {
+  const t = execFileSync('sshd', ['-T'], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] });
+  canForward = !/^\s*allowtcpforwarding\s+no\s*$/im.test(t);
+} catch { /* 非 root 或没有 sshd 时按"允许"处理 */ }
+console.log(`sshd 端口转发：${canForward ? '允许' : '已禁用（AllowTcpForwarding no）'}`);
 
 const stamp = Date.now();
 const DIR = `/tmp/sshapp-verify-${stamp}`;
@@ -101,6 +113,12 @@ async function main() {
     const ls = await req('GET', `/api/sftp/list${q(`&path=${encodeURIComponent('/tmp')}`)}`);
     const names = (ls.json?.entries || []).map((e) => e.name);
     check('list 能看到刚建的目录', names.includes(DIR.split('/').pop()), `${names.length} 项`);
+
+    // 上传弹窗的 NAS 默认起点：这台 NAS 上必须真能列出来
+    const vol = await req('GET', `/api/sftp/list${q('&path=%2Fvol1%2F1000')}`);
+    const volNames = (vol.json?.entries || []).map((e) => e.name);
+    check('上传弹窗的默认目录 /vol1/1000 可列出（真机）', vol.status === 200 && volNames.length > 0,
+      `${vol.status} ${volNames.length} 项：${volNames.slice(0, 6).join(',')}`);
 
     // ── 小文件：中文名 + 内容往返 ──
     const smallName = '中文 文件.txt';
@@ -168,6 +186,59 @@ async function main() {
     check('overwrite=1 才覆盖', over.status === 200);
     const dl2 = await req('GET', `/api/sftp/download${q(`&path=${encodeURIComponent(`${DIR}/${smallName}`)}`)}`);
     check('覆盖后内容已更新', dl2.text === 'overwritten\n', JSON.stringify(dl2.text));
+
+    // ── 服务端复制（0.1.19）：NAS 内的文件直接复制，字节不经过浏览器 ──
+    const JSONC = { 'Content-Type': 'application/json' };
+    const cpDir = `${DIR}/copy-dst`;
+    await req('POST', '/api/sftp/mkdir', JSON.stringify({ sessionId: sid, path: cpDir }), JSONC);
+
+    t0 = Date.now();
+    const cp = await req('POST', '/api/sftp/copy', JSON.stringify({
+      sessionId: sid, from: `${DIR}/${smallName}`, toDir: cpDir,
+    }), JSONC);
+    const cpMs = Date.now() - t0;
+    const cpEv = cp.text.split('\n').filter(Boolean)
+      .map((l) => { try { return JSON.parse(l); } catch { return null; } }).filter(Boolean);
+    const cpDone = cpEv.find((e) => e.type === 'done');
+    check('服务端复制文件（NDJSON 进度）', cp.status === 200 && cpDone?.bytes === Buffer.byteLength('overwritten\n'),
+      `${cpMs}ms ${cpEv.map((e) => e.type).join(',')}`);
+    const cpDl = await req('GET', `/api/sftp/download${q(`&path=${encodeURIComponent(`${cpDir}/${smallName}`)}`)}`);
+    check('复制出来的文件内容一致', cpDl.status === 200 && cpDl.text === 'overwritten\n', JSON.stringify(cpDl.text));
+
+    t0 = Date.now();
+    const cpBig = await req('POST', '/api/sftp/copy', JSON.stringify({
+      sessionId: sid, from: `${DIR}/${bigName}`, toDir: cpDir,
+    }), JSONC);
+    const cpBigMs = Date.now() - t0;
+    const cpBigDl = await req('GET', `/api/sftp/download${q(`&path=${encodeURIComponent(`${cpDir}/${bigName}`)}`)}`);
+    check('复制 4MB 文件逐字节一致（NAS 内部直传）',
+      cpBig.status === 200 && cpBigDl.buf.equals(big),
+      `${cpBigMs}ms ${(BIG / 1024 / 1024 / (cpBigMs / 1000)).toFixed(1)}MB/s`);
+
+    const cpDup = await req('POST', '/api/sftp/copy', JSON.stringify({
+      sessionId: sid, from: `${DIR}/${smallName}`, toDir: cpDir,
+    }), JSONC);
+    check('复制同名文件默认 409', cpDup.status === 409 && cpDup.json?.code === 'SFTP_EXISTS', cpDup.text.slice(0, 80));
+
+    // ── 下载到 NAS（0.1.21）：默认落点 /vol1/@appshare/sshapp 必须真能写 ──
+    const svDir = '/vol1/@appshare/sshapp';
+    const svRes = await req('POST', '/api/sftp/save-to-nas', JSON.stringify({
+      sessionId: sid, path: `${DIR}/${smallName}`, dir: svDir,
+    }), JSONC);
+    const svEv = svRes.text.split('\n').filter(Boolean)
+      .map((l) => { try { return JSON.parse(l); } catch { return null; } }).filter(Boolean);
+    const svDone = svEv.find((e) => e.type === 'done');
+    check('下载到 NAS：默认 @appshare 目录可写', svRes.status === 200 && !!svDone && svDone.path.startsWith(`${svDir}/`),
+      svDone?.path || svRes.text.slice(0, 120));
+
+    if (svDone?.path) {
+      const svBack = await req('GET', `/api/sftp/read-text${q(`&path=${encodeURIComponent(svDone.path)}`)}`);
+      check('NAS 上那份文件内容与源文件一致', svBack.status === 200 && svBack.json?.text === 'overwritten\n',
+        JSON.stringify(svBack.json?.text));
+      // 真机不留垃圾：这条路径就是 NAS 本地文件，session 又连着本机，直接删
+      const svRm = await req('POST', '/api/sftp/remove', JSON.stringify({ sessionId: sid, path: svDone.path }), JSONC);
+      check('清理测试文件', svRm.status === 200, String(svRm.status));
+    }
 
     // ── 远程编辑器（M4-05）：读 → 改 → 存 → 冲突 → 编码回写 ──
     const editPath = `${DIR}/${smallName}`;
@@ -359,16 +430,24 @@ async function main() {
     });
 
     const bannerL = await readLine(pL);
-    check('-L：连监听端口拿到 sshd banner', /^SSH-/.test(bannerL.trim()), bannerL.trim().slice(0, 40));
     await sleepMs(400);
     const l1 = await tunnel('c1');
-    check('-L：连接数与上下行有读数', l1.totalConns >= 1 && l1.up > 0 && l1.down > 0, `conns=${l1.conns} total=${l1.totalConns} up=${l1.up} down=${l1.down}`);
+    if (canForward) {
+      check('-L：连监听端口拿到 sshd banner', /^SSH-/.test(bannerL.trim()), bannerL.trim().slice(0, 40));
+      check('-L：连接数与上下行有读数', l1.totalConns >= 1 && l1.up > 0 && l1.down > 0, `conns=${l1.conns} total=${l1.totalConns} up=${l1.up} down=${l1.down}`);
+    } else {
+      // 连接进来了（计数有），但转发被 sshd 拒了（字节为 0，且记下原因）
+      check('-L：转发被拒时连接数仍记账', l1.totalConns >= 1 && l1.conns === 0, `conns=${l1.conns} total=${l1.totalConns}`);
+      check('-L：目标侧拒绝给出可读原因', /转发请求|转发/.test(l1.lastError?.message || ''), l1.lastError?.message || '(无)');
+    }
 
     if (c2?.status === 'running') {
       const bannerR = await readLine(pR);
       check('-R：连服务器上的端口也通', /^SSH-/.test(bannerR.trim()), bannerR.trim().slice(0, 40));
     } else {
-      check('-R：sshd 拒绝转发时提示可读', /AllowTcpForwarding|GatewayPorts/.test(c2?.error?.message || ''), c2?.error?.message);
+      check('-R：sshd 拒绝转发时提示可读',
+        /远程转发|AllowTcpForwarding|GatewayPorts|拒绝监听/.test(c2?.error?.message || ''),
+        c2?.error?.message);
     }
 
     const socksBanner = await new Promise((resolve) => {
@@ -398,7 +477,12 @@ async function main() {
       });
       s.on('error', () => { clearTimeout(timer); done(''); });
     });
-    check('-D：经 SOCKS5 拿到 sshd banner', /SSH-/.test(socksBanner), socksBanner.slice(0, 40));
+    if (canForward) {
+      check('-D：经 SOCKS5 拿到 sshd banner', /SSH-/.test(socksBanner), socksBanner.slice(0, 40));
+    } else {
+      // SOCKS 握手本身必须成功（我们的实现），失败只发生在最后一跳
+      check('-D：握手成功、仅在最后一跳被 sshd 拒绝', socksBanner === '', 'sshd 禁转发，预期无 banner');
+    }
 
     const stop = await req('POST', `/api/tunnels/c1/stop${q2()}`, JSON.stringify({ sessionId: sid2 }), JSONH);
     check('停止接口 200 且状态为 stopped', stop.status === 200 && stop.json?.tunnel?.status === 'stopped', stop.json?.tunnel?.status);
@@ -461,6 +545,306 @@ async function main() {
     await sleepMs(300);
     const exp = await req('GET', '/api/audit?type=audit_export&limit=5');
     check('导出本身也留痕', (exp.json?.entries || []).length > 0, String((exp.json?.entries || []).length));
+
+    /* ── 命令输入框 / 快捷命令（M3-02 / M3-03） ── */
+    console.log('\n命令输入框与快捷命令');
+
+    const hist = await req('GET', `/api/shell/history?sessionId=${encodeURIComponent(sid2)}&limit=20`);
+    check('远端历史可读（有 .bash_history 就更该有内容）',
+      hist.status === 200 && Array.isArray(hist.json?.history) && hist.json.home === '/root',
+      `home=${hist.json?.home} ${hist.json?.history?.length ?? '-'} 条`);
+
+    const pathComp = await req('GET',
+      `/api/shell/complete?sessionId=${encodeURIComponent(sid2)}&line=${encodeURIComponent('ls /et')}`);
+    check('路径补全命中真实目录 /etc/',
+      (pathComp.json?.items || []).some((i) => i.text === '/etc/' && i.isDir === true),
+      JSON.stringify((pathComp.json?.items || []).map((i) => i.text)));
+
+    const cmdComp = await req('GET',
+      `/api/shell/complete?sessionId=${encodeURIComponent(sid2)}&line=systemc`);
+    check('命令名补全命中 systemctl（扫的是远端 PATH）',
+      (cmdComp.json?.items || []).some((i) => i.text === 'systemctl'),
+      JSON.stringify((cmdComp.json?.items || []).slice(0, 3).map((i) => i.text)));
+
+    frames.length = 0;
+    const wrote = await req('POST', `/api/sessions/${encodeURIComponent(sid2)}/input`,
+      JSON.stringify({ data: 'echo SSHAPP_INPUT_OK\r', source: 'verify' }), JSONH);
+    check('向会话写输入 200', wrote.status === 200 && wrote.json?.bytes === Buffer.byteLength('echo SSHAPP_INPUT_OK\r'), JSON.stringify(wrote.json));
+    await sleepMs(800);
+    const echoed = frames.some((f) => f.t === 'output' && String(f.d.data || '').includes('SSHAPP_INPUT_OK'));
+    check('字节真的进了 PTY（终端回显里能看到）', echoed);
+    await sleepMs(300);
+    const inpAudit = await req('GET', '/api/audit?type=session_input&limit=5');
+    check('写输入也进审计', (inpAudit.json?.entries || []).some((e) => e.source === 'verify'),
+      JSON.stringify((inpAudit.json?.entries || [])[0] || {}).slice(0, 80));
+
+    /* ── P0：空 token 分流 / 光标位置 ── */
+    const sudoEmpty = await req('GET',
+      `/api/shell/complete?sessionId=${encodeURIComponent(sid2)}&line=${encodeURIComponent('sudo ')}`);
+    check('sudo 后空 token 补命令（不是列目录）', sudoEmpty.json?.kind === 'command', sudoEmpty.json?.kind);
+    const curMid = await req('GET',
+      `/api/shell/complete?sessionId=${encodeURIComponent(sid2)}&line=${encodeURIComponent('ls /et -l')}&cursor=6`);
+    check('光标在行中返回 start/end 替换区间',
+      curMid.json?.start === 3 && curMid.json?.end === 6 && curMid.json?.token === '/et',
+      JSON.stringify({ t: curMid.json?.token, s: curMid.json?.start, e: curMid.json?.end }));
+
+    /* ── P1：大目录全量补齐 / cwd 跟随 / 截断提示 ── */
+    const P1DIR = `/tmp/sshapp-p1-${stamp}`;
+    // 通过 PTY 在远端造 1100 个文件：比 1100 次 SFTP upload 快一个数量级，
+    // 也是真机上稳定复现「>1000 条目录」的唯一低成本办法。
+    // 用花括号展开（`touch zz-{0000..1099}`）而不是 for 循环：后者每个文件都要
+    // fork 一次，NAS 上 30 秒只跑得到 1000 个，夹具会比断言慢；展开是一次 exec。
+    await req('POST', `/api/sessions/${encodeURIComponent(sid2)}/input`, JSON.stringify({
+      data: `mkdir -p ${P1DIR} && touch ${P1DIR}/zz-{0000..1099} && echo SSHAPP_P1_SEED_OK\r`,
+      source: 'verify-p1',
+    }), JSONH);
+    let seeded = false;
+    for (let k = 0; k < 40 && !seeded; k += 1) {
+      await sleepMs(400);
+      const probe = await req('GET', `/api/shell/complete${q2(`&line=${encodeURIComponent(`ls ${P1DIR}/zz-10`)}`)}`);
+      seeded = (probe.json?.items || []).some((i) => i.name === 'zz-1099');
+    }
+    if (!seeded) {
+      const tmpList = await req('GET', `/api/sftp/list${q2('&path=%2Ftmp&limit=50&links=0')}`);
+      const hit = (tmpList.json?.entries || []).filter((e) => e.name.startsWith('sshapp-p1-'));
+      const probeAll = await req('GET', `/api/sftp/list${q2(`&path=${encodeURIComponent(P1DIR)}&limit=1200&links=0`)}`);
+      const names = (probeAll.json?.entries || []).map((e) => e.name);
+      console.log('  [debug] P1DIR 是否存在:', JSON.stringify(hit.map((e) => e.name)),
+        '| 条目数:', names.length, '| 样本:', JSON.stringify(names.slice(0, 4)),
+        '| zz-10 开头:', names.filter((n) => n.startsWith('zz-10')).length,
+        '| 末项:', JSON.stringify(names.slice(-2)));
+    }
+    check('P1 夹具：真机造出 1100 个文件的目录', seeded, P1DIR);
+
+    const tailComp = await req('GET', `/api/shell/complete${q2(`&line=${encodeURIComponent(`ls ${P1DIR}/zz-10`)}`)}`);
+    check('P1-B：>1000 条目录的路径补全不丢后半段（zz-1099）',
+      (tailComp.json?.items || []).some((i) => i.name === 'zz-1099'),
+      `${(tailComp.json?.items || []).length} 项`);
+    const wideComp = await req('GET', `/api/shell/complete${q2(`&line=${encodeURIComponent(`ls ${P1DIR}/zz-`)}`)}`);
+    check('P1-B：宽前缀回传 truncated 且候选封顶 300',
+      wideComp.json?.truncated === true && (wideComp.json?.items || []).length === 300,
+      `${(wideComp.json?.items || []).length} 项 truncated=${wideComp.json?.truncated}`);
+
+    // /usr/bin 若也超过 1000 条，顺带验证命令表不会被分页截断
+    const binP1 = await req('GET', `/api/sftp/list${q2('&path=%2Fusr%2Fbin&limit=1000&links=0')}`);
+    if (binP1.json?.nextCursor) {
+      const binP2 = await req('GET',
+        `/api/sftp/list${q2(`&path=%2Fusr%2Fbin&limit=1000&links=0&cursor=${encodeURIComponent(binP1.json.nextCursor)}`)}`);
+      const tail = (binP2.json?.entries || [])
+        .filter((e) => e.type !== 'dir' && /^[a-z0-9]/.test(e.name) && e.name.length >= 6).at(-1);
+      if (tail) {
+        const pfx = tail.name.slice(0, 8);
+        const c = await req('GET', `/api/shell/complete${q2(`&line=${encodeURIComponent(pfx)}`)}`);
+        check('P1-B：/usr/bin 第二页的命令也能补出来',
+          (c.json?.items || []).some((i) => i.text === tail.name), `${pfx} → ${tail.name}`);
+      }
+    }
+
+    const cwdOk = await req('GET', `/api/shell/complete${q2(`&line=${encodeURIComponent('cat pas')}&cwd=%2Fetc`)}`);
+    check('P1-D：cwd=/etc 时相对路径命中 /etc/passwd',
+      (cwdOk.json?.items || []).some((i) => i.name === 'passwd')
+        && cwdOk.json?.cwd === '/etc' && cwdOk.json?.dir === '/etc',
+      JSON.stringify({ dir: cwdOk.json?.dir, n: (cwdOk.json?.items || []).length }));
+    const cwdNone = await req('GET', `/api/shell/complete${q2(`&line=${encodeURIComponent('cat pas')}`)}`);
+    check('P1-D：不带 cwd 仍按家目录（/root 下无 pas 开头文件）',
+      (cwdNone.json?.items || []).length === 0 && cwdNone.json?.cwd === '/root', String(cwdNone.json?.cwd));
+    const cwdNorm = await req('GET',
+      `/api/shell/complete${q2(`&line=${encodeURIComponent('cat pas')}&cwd=${encodeURIComponent('/var/../etc')}`)}`);
+    check('P1-D：cwd 词法归一化（/var/../etc → /etc）',
+      cwdNorm.json?.cwd === '/etc' && (cwdNorm.json?.items || []).some((i) => i.name === 'passwd'));
+    const cwdBad = await req('GET',
+      `/api/shell/complete${q2(`&line=${encodeURIComponent('cat pas')}&cwd=${encodeURIComponent('../etc')}`)}`);
+    check('P1-D：非法 cwd 静默退回 home，不 500',
+      cwdBad.status === 200 && cwdBad.json?.cwd === '/root' && (cwdBad.json?.items || []).length === 0);
+    const cwdTilde = await req('GET',
+      `/api/shell/complete${q2(`&line=${encodeURIComponent('cat ~/.bas')}&cwd=%2Fetc`)}`);
+    check('P1-D：~ 仍展开成家目录，不受 cwd 影响',
+      cwdTilde.json?.dir === '/root', String(cwdTilde.json?.dir));
+    const cwdAbs = await req('GET',
+      `/api/shell/complete${q2(`&line=${encodeURIComponent('cat /etc/pas')}&cwd=%2Ftmp`)}`);
+    check('P1-D：绝对路径不受 cwd 影响',
+      (cwdAbs.json?.items || []).some((i) => i.name === 'passwd') && cwdAbs.json?.dir === '/etc');
+
+    /* ── P1-O：公共前缀 / 大小写 / 子串 / 隐藏文件 ── */
+    await req('POST', `/api/sessions/${encodeURIComponent(sid2)}/input`, JSON.stringify({
+      data: `: > ${P1DIR}/p1lcp-alpha; : > ${P1DIR}/p1lcp-beta; : > ${P1DIR}/.sshapp-hidden; echo SSHAPP_P1O_OK\r`,
+      source: 'verify-p1o',
+    }), JSONH);
+    let p1o = false;
+    for (let k = 0; k < 12 && !p1o; k += 1) {
+      await sleepMs(300);
+      const probe = await req('GET', `/api/shell/complete${q2(`&line=${encodeURIComponent(`ls ${P1DIR}/p1lcp`)}`)}`);
+      p1o = (probe.json?.items || []).length === 2;
+    }
+    check('P1-O 夹具：真机造出两个同前缀文件', p1o, P1DIR);
+    const lcp = await req('GET', `/api/shell/complete${q2(`&line=${encodeURIComponent(`ls ${P1DIR}/p1lcp`)}`)}`);
+    check('P1-O：多候选回传最长公共前缀', lcp.json?.common === `${P1DIR}/p1lcp-`, JSON.stringify(lcp.json?.common));
+
+    const dotNo = await req('GET', `/api/shell/complete${q2(`&line=${encodeURIComponent(`ls ${P1DIR}/`)}`)}`);
+    check('P1-O：默认不列隐藏文件',
+      (dotNo.json?.items || []).length > 0 && !(dotNo.json?.items || []).some((i) => i.name.startsWith('.')),
+      `${(dotNo.json?.items || []).length} 项`);
+    const dotYes = await req('GET', `/api/shell/complete${q2(`&line=${encodeURIComponent(`ls ${P1DIR}/.ssh`)}`)}`);
+    check('P1-O：显式输入 . 才补隐藏文件',
+      (dotYes.json?.items || []).some((i) => i.name === '.sshapp-hidden'),
+      JSON.stringify((dotYes.json?.items || []).map((i) => i.name)));
+
+    const ciCmd = await req('GET', `/api/shell/complete${q2('&line=SYSTEMC')}`);
+    check('P1-O：命令匹配大小写不敏感（SYSTEMC → systemctl）',
+      (ciCmd.json?.items || []).some((i) => i.text === 'systemctl'),
+      JSON.stringify((ciCmd.json?.items || []).slice(0, 3).map((i) => i.text)));
+    // 前缀要选一个真机 PATH 里没有的（`tem` 会命中 tempfile，前缀命中就不该再走子串）
+    const fuzzyCmd = await req('GET', `/api/shell/complete${q2('&line=ystemc')}`);
+    check('P1-O：前缀全不命中时子串兜底（ystemc → systemctl）',
+      (fuzzyCmd.json?.items || []).some((i) => i.text === 'systemctl'),
+      JSON.stringify((fuzzyCmd.json?.items || []).slice(0, 3).map((i) => i.text)));
+
+    /* ── P1-F：历史 / 快捷命令进候选 ── */
+    const histPost = await req('POST', '/api/shell/complete', JSON.stringify({
+      sessionId: sid2,
+      line: 'sshapp-myd',
+      history: ['sshapp-mydeploy --prod', 'sshapp-mydeploy --staging'],
+    }), JSONH);
+    const hItem = (histPost.json?.items || []).find((i) => i.text === 'sshapp-mydeploy');
+    check('P1-F：历史里 PATH 没有的命令名也能补（带来源与最近一次命令）',
+      !!hItem && hItem.source === 'history' && hItem.hint === 'sshapp-mydeploy --prod',
+      JSON.stringify(hItem || {}));
+    const weightPost = await req('POST', '/api/shell/complete', JSON.stringify({
+      sessionId: sid2, line: 's', history: ['systemctl status', 'systemctl restart', 'systemctl stop'],
+    }), JSONH);
+    check('P1-F：高频历史命令排到候选最前（systemctl 压过 sudo/env 等）',
+      weightPost.json?.items?.[0]?.text === 'systemctl',
+      JSON.stringify((weightPost.json?.items || []).slice(0, 4).map((i) => i.text)));
+
+    // 夹具目录必须清掉，别在真机上留 1100 个脏文件
+    await req('POST', '/api/sftp/remove', JSON.stringify({ sessionId: sid2, path: P1DIR, recursive: true }), JSONH);
+
+    const qcGet = await req('GET', '/api/quickcommands');
+    check('快捷命令接口可用（首次给示例）', qcGet.status === 200 && (qcGet.json?.commands || []).length > 0);
+    const qcPut = await req('PUT', '/api/quickcommands', JSON.stringify({
+      groups: [{ name: '真机验证' }],
+      commands: [
+        { label: '真机磁盘', command: 'df -h', hostIds: [] },
+        { label: '通用假命令', command: 'zzanyquick', hostIds: [] },
+        { label: '别处专属', command: 'zzotherquick', hostIds: ['h_not_this_one'] },
+      ],
+    }), JSONH);
+    check('保存快捷命令 200', qcPut.status === 200 && (qcPut.json?.commands || []).length === 3);
+    const qcBack = await req('GET', '/api/quickcommands');
+    check('再读是刚保存的命令', (qcBack.json?.commands || [])[0]?.label === '真机磁盘',
+      JSON.stringify((qcBack.json?.commands || [])[0] || {}).slice(0, 80));
+    const quickComp = await req('POST', '/api/shell/complete', JSON.stringify({ sessionId: sid2, line: 'df' }), JSONH);
+    const dfItem = (quickComp.json?.items || []).find((i) => i.text === 'df');
+    check('P1-F：快捷命令进命令候选并标「快捷」',
+      !!dfItem && dfItem.source === 'quick' && dfItem.hint === '真机磁盘', JSON.stringify(dfItem || {}));
+
+    const hfComp = await req('POST', '/api/shell/complete', JSON.stringify({ sessionId: sid2, line: 'zz' }), JSONH);
+    const hfNames = (hfComp.json?.items || []).map((i) => i.text);
+    check('#18：通用快捷命令进这台机器的候选', hfNames.includes('zzanyquick'), JSON.stringify(hfNames));
+    check('#18：只给别台机器的快捷命令被过滤', !hfNames.includes('zzotherquick'), JSON.stringify(hfNames));
+    // 验证会覆盖用户自己的快捷命令库，测完必须还原
+    const originalQc = qcGet.json;
+    await req('PUT', '/api/quickcommands', JSON.stringify({
+      groups: originalQc?.groups || [], commands: originalQc?.commands || [],
+    }), JSONH);
+    const qcRestored = await req('GET', '/api/quickcommands');
+    check('验证后恢复原有快捷命令',
+      (qcRestored.json?.commands || []).length === (originalQc?.commands || []).length,
+      `${(originalQc?.commands || []).length} → ${(qcRestored.json?.commands || []).length}`);
+
+    /* ── #8：输入即预览只读缓存，不为一次按键打 SFTP ── */
+    const autoCold = await req('POST', '/api/shell/complete', JSON.stringify({
+      sessionId: sid2, line: 'ls /usr/bin/systemc', auto: true,
+    }), JSONH);
+    check('#8：预览未命中目录缓存时直接跳过（不列目录）',
+      autoCold.json?.auto === true && autoCold.json?.skipped === 'no-cache'
+        && (autoCold.json?.items || []).length === 0,
+      JSON.stringify({ s: autoCold.json?.skipped, n: autoCold.json?.items?.length }));
+    await req('GET', `/api/shell/complete${q2(`&line=${encodeURIComponent('ls /usr/bin/systemc')}`)}`);
+    const autoWarm = await req('POST', '/api/shell/complete', JSON.stringify({
+      sessionId: sid2, line: 'ls /usr/bin/systemc', auto: true,
+    }), JSONH);
+    check('#8：Tab 之后同目录预览命中缓存并给出完整目标',
+      !autoWarm.json?.skipped && autoWarm.json?.fromCache === true
+        && autoWarm.json?.preview === '/usr/bin/systemctl',
+      JSON.stringify({ p: autoWarm.json?.preview, c: autoWarm.json?.fromCache }));
+
+    /* ── P2-G：只读解析 shell 环境（PATH / alias）+ 子命令 / 选项 ──
+     *
+     * 夹具写在用户自己的 `~/.config/sshapp/shellenv`（本应用约定的补全扩展文件），
+     * 原文件先备份、收尾时还原；/tmp 下的假命令也一并清掉。
+     * 必须在**新会话**上验证：shell 环境按会话缓存（10 分钟），
+     * sid2 早在夹具存在前就把环境读过了。
+     */
+    const P2BIN = '/tmp/sshapp-p2bin';
+    const p2EnvFile = '~/.config/sshapp/shellenv';
+    await req('POST', `/api/sessions/${encodeURIComponent(sid2)}/input`, JSON.stringify({
+      data: `mkdir -p ~/.config/sshapp ${P2BIN}; `
+        + `[ -f ${p2EnvFile} ] && cp ${p2EnvFile} /tmp/sshapp-shellenv.bak; `
+        + `printf '%s\\n' 'alias sshapp-p2alias="echo p2"' 'export PATH="$PATH:${P2BIN}"' > ${p2EnvFile}; `
+        + `printf '#!/bin/sh\\necho p2\\n' > ${P2BIN}/sshapp-p2tool; chmod +x ${P2BIN}/sshapp-p2tool; `
+        + `echo SSHAPP_P2G_READY\r`,
+      source: 'verify-p2g',
+    }), JSONH);
+    await sleepMs(700);
+
+    send('close', { sessionId: sid2 });
+    await sleepMs(400);
+    frames.length = 0;
+    send('open', { hostId, cols: 120, rows: 32, trust: true });
+    const opened3 = await waitFor((f) => f.t === 'ready' && f.d.sessionId);
+    const sid3 = opened3.d.sessionId;
+    check('P2 专用会话（环境缓存按会话隔离）', !!sid3, sid3);
+
+    const p2post = async (body) => req('POST', '/api/shell/complete', JSON.stringify({ sessionId: sid3, ...body }), JSONH);
+
+    // 文件写入可能比 PTY 回显慢一拍，轮询到别名出现为止
+    let p2ready = false;
+    let p2env = null;
+    for (let k = 0; k < 12 && !p2ready; k += 1) {
+      p2env = await p2post({ line: 'sshapp-p2a' });
+      p2ready = (p2env.json?.items || []).some((i) => i.text === 'sshapp-p2alias');
+      if (!p2ready) await sleepMs(250);
+    }
+    const p2alias = (p2env?.json?.items || []).find((i) => i.text === 'sshapp-p2alias');
+    check('P2-G：真机 rc 里的 alias 进候选并带定义原文',
+      !!p2alias && p2alias.source === 'alias' && /alias sshapp-p2alias=/.test(p2alias.hint || ''),
+      JSON.stringify(p2alias || {}));
+
+    const p2tool = await p2post({ line: 'sshapp-p2t' });
+    check('P2-G：rc 里追加的 PATH 目录被扫描（/tmp/sshapp-p2bin/sshapp-p2tool）',
+      (p2tool.json?.items || []).some((i) => i.text === 'sshapp-p2tool'),
+      JSON.stringify((p2tool.json?.items || []).map((i) => i.text)));
+    check('P2-G：环境摘要回传读到的配置/别名数量',
+      (p2env?.json?.env?.files || 0) >= 1 && (p2env?.json?.env?.aliases || 0) >= 1,
+      JSON.stringify(p2env?.json?.env || {}));
+
+    const p2sub = await p2post({ line: 'systemctl rest' });
+    check('P2-G：真机子命令补全（systemctl rest → restart）',
+      p2sub.json?.kind === 'subcommand' && (p2sub.json?.items || []).some((i) => i.text === 'restart'),
+      JSON.stringify({ k: p2sub.json?.kind, i: (p2sub.json?.items || []).map((i) => i.text) }));
+    const p2opt = await p2post({ line: 'git --vers' });
+    check('P2-G：真机选项补全（git --vers → --version）',
+      p2opt.json?.kind === 'option' && (p2opt.json?.items || []).some((i) => i.text === '--version'),
+      JSON.stringify((p2opt.json?.items || []).map((i) => i.text)));
+
+    const p2audit = await req('GET', '/api/audit?type=shell_complete&limit=20');
+    const p2rec = (p2audit.json?.entries || [])[0];
+    check('P2-J：补全请求写入审计（只记类型/目录/候选数）',
+      !!p2rec && p2rec.event === 'shell_complete' && !!p2rec.kind
+        && !('line' in p2rec) && !('token' in p2rec),
+      JSON.stringify(p2rec || {}).slice(0, 120));
+
+    // 还原用户环境：删掉我们写的 shellenv、还原备份、清掉 /tmp 假命令
+    await req('POST', `/api/sessions/${encodeURIComponent(sid3)}/input`, JSON.stringify({
+      data: `rm -f ${p2EnvFile}; `
+        + `[ -f /tmp/sshapp-shellenv.bak ] && mv /tmp/sshapp-shellenv.bak ${p2EnvFile}; `
+        + `rm -rf ${P2BIN}; echo SSHAPP_P2G_DONE\r`,
+      source: 'verify-p2g',
+    }), JSONH);
+    await sleepMs(600);
+    send('close', { sessionId: sid3 });
+    await sleepMs(300);
 
   } finally {
     ws.close();

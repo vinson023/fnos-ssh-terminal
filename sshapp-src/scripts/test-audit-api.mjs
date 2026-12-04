@@ -237,6 +237,10 @@ async function main() {
     check('两页不是同一条', page2.json?.entries?.[0]?.ts !== page1.json?.entries?.[0]?.ts);
 
     /* ── 7. 导出 ── */
+    // 导出会异步追加一条 audit_export 留痕，所以"记录数"必须在导出**之前**取，
+    // 否则基准里会混进导出自己写下的记录，断言变成看时序碰运气。
+    const beforeExport = await api('GET', '/api/audit?limit=500', { uid: 'alice' });
+    const expectedRows = (beforeExport.json?.entries || []).length;
     const csv = await api('GET', '/api/audit/export', { uid: 'alice' });
     check('导出返回 CSV', csv.status === 200 && /text\/csv/.test(csv.headers.get('content-type') || ''));
     check('导出带下载文件名', /attachment; filename="sshapp-audit-\d{8}\.csv"/.test(csv.headers.get('content-disposition') || ''), csv.headers.get('content-disposition'));
@@ -251,8 +255,7 @@ async function main() {
     check('CSV 含会话开与关两行', csv.text.includes('session_open') && csv.text.includes('session_close'));
     check('CSV 里没有别的用户', !csv.text.includes(',bob,'));
     const rows = csv.text.trim().split('\n').length - 1;
-    const all = await api('GET', '/api/audit?limit=500', { uid: 'alice' });
-    check('CSV 行数等于可查记录数', rows === (all.json?.entries || []).length, `${rows} vs ${all.json?.entries?.length}`);
+    check('CSV 行数等于导出时刻的可查记录数', rows === expectedRows, `${rows} vs ${expectedRows}`);
     const exported = await waitAudit('alice', (e) => e.event === 'audit_export');
     check('导出本身也留痕', !!exported && exported.rows === rows, `rows=${exported?.rows}`);
 

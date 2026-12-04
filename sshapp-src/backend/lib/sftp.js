@@ -13,14 +13,26 @@
 //     ③ 保证返回给前端的路径是规范化的，避免 UI 里出现 `/a//b/../c` 这种
 //        每次点击都变化的路径，导致面包屑和缓存错乱。
 import { randomBytes } from 'node:crypto';
+import fsLocal from 'node:fs';
+import fsp from 'node:fs/promises';
+import { basename as pathBase, join as pathJoin, resolve as pathResolve, extname as pathExt } from 'node:path';
+import { pipeline } from 'node:stream/promises';
 
 import { SshError } from './sshsession.js';
 
 const MAX_PATH = 4096;
 const MAX_DEPTH = 64;
 const MAX_REMOVE_NODES = 20000;
+// 服务端复制的节点上限。删除是"删坏了也没了"，复制是"丢一份新的"，
+// 上限比 remove 更保守：一次点错就复制几十万个文件，用户也等不起。
+const MAX_COPY_NODES = 5000;
 const DEFAULT_LIMIT = 200;
 const MAX_LIMIT = 1000;
+// 补全专用上限：文件面板必须分页（一次给 1000 条已经不少），但补全要按前缀
+// 从**整份**目录里筛，只看第一页会让 /usr/bin 后半段的命令永久补不出来。
+// 这里是"服务端内部"的硬上限，不开放给 UI 分页，避免把几万条 readdir 结果
+// 塞进一次 HTTP 响应；超了就截断并让前端提示用户多打几个字符。
+export const COMPLETE_MAX_ENTRIES = 20000;
 
 const TIMEOUT_MS = Number(process.env.SFTP_TIMEOUT_MS) > 0 ? Number(process.env.SFTP_TIMEOUT_MS) : 15000;
 
@@ -400,6 +412,35 @@ export class SftpService {
     };
   }
 
+  /**
+   * 补全专用的目录列举：一次 readdir 拿全量，不分页、不解析软链接、不排序。
+   *
+   * 与 list() 的区别是刻意的：
+   *   · list() 面向文件面板，要排序 + 分页 + 解析软链接，limit 被 MAX_LIMIT 夹住；
+   *   · 补全只关心"有没有以这个前缀开头的名字"，排序交给 shellkit.filterEntries，
+   *     软链接解析会多打 N 次 stat，分页则会丢掉后半段条目。
+   * 仍保留 COMPLETE_MAX_ENTRIES 硬上限并回传 truncated，供上层降级提示。
+   */
+  async listForComplete(p, { max = COMPLETE_MAX_ENTRIES } = {}) {
+    const dir = await this._resolvePath(p);
+    const raw = await this._call('readdir', dir);
+    if (!Array.isArray(raw)) throw new SshError('SFTP_FAILED', '远端返回的目录列表格式异常');
+    const n = Number(max);
+    const cap = Number.isFinite(n) && n > 0
+      ? Math.min(COMPLETE_MAX_ENTRIES, Math.floor(n))
+      : COMPLETE_MAX_ENTRIES;
+    const entries = [];
+    let truncated = false;
+    for (const item of raw) {
+      const name = item?.filename;
+      // 与 list() 同样的过滤：名字异常会让后续路径拼接出错
+      if (!name || name === '.' || name === '..' || name.includes('/')) continue;
+      if (entries.length >= cap) { truncated = true; break; }
+      entries.push({ name, type: describeAttrs(item.attrs || item).type });
+    }
+    return { path: dir, entries, total: entries.length, truncated };
+  }
+
   async _resolveLinks(entries) {
     const links = entries.filter((e) => e.type === 'symlink');
     if (!links.length) return;
@@ -482,6 +523,243 @@ export class SftpService {
 
     await this._call('rename', src, dst);
     return { ok: true, from: src, to: dst };
+  }
+
+  /**
+   * 服务端复制：把远端已有的文件/目录复制到另一个目录。
+   *
+   * 「上传」有两种来源——用户电脑上的文件（HTTP raw body）和 NAS 上本来就有的
+   * 文件。后者如果走"先下载再上传"，同一份字节要在 NAS↔浏览器之间过两遍，
+   * 几十 GB 的目录等于不可用；所以复制全程在 NAS 内部完成，浏览器只收进度。
+   *
+   * 四个刻意的选择：
+   *   ① 先走一遍源拿到总字节数：进度条要有真实分母，也能在写第一个字节之前
+   *      发现节点过多并失败，而不是复制到一半才中断；
+   *   ② 目标存在就拒绝，除非调用方显式 overwrite——静默覆盖别人的文件不可接受；
+   *   ③ 中途失败/取消时删掉半成品：一个内容不完整、名字却正常的文件，
+   *      比一个明确的失败危险得多；
+   *   ④ 软链接按目标内容复制（跟随）。SFTP 的 symlink 各服务器支持不一致，
+   *      "复制出来打不开的链接"比"复制成普通文件"更糟；断链跳过并计数。
+   */
+  async copyRemote(from, toDir, { overwrite = false, onPlan, onProgress, signal, maxNodes = MAX_COPY_NODES } = {}) {
+    const src = await this._resolvePath(from);
+    if (src === '/' || src === '.') throw invalid('不能复制根目录');
+    const toIn = normalizeRemotePath(toDir);
+    const dstDir = toIn === '.' ? await this.realpath('.') : toIn;
+
+    const srcStat = await this.stat(src);
+    const dirStat = await this._lstatOptional(dstDir);
+    if (!dirStat) throw new SshError('SFTP_NOT_FOUND', '目标目录不存在', { path: dstDir });
+    if (dirStat.type !== 'dir') throw new SshError('SFTP_NOT_A_DIR', '目标不是目录', { path: dstDir });
+
+    const dst = joinRemote(dstDir, basename(src));
+    if (dst === src) throw invalid('源和目标是同一个位置');
+    if (dst.startsWith(`${src}/`)) throw invalid('不能把目录复制到它自己的子目录下');
+
+    const plan = { files: [], dirs: [], skipped: [], total: 0 };
+    if (srcStat.type === 'dir') {
+      await this._planCopy(src, dst, plan, maxNodes);
+    } else {
+      plan.files.push({ src, dst, mode: srcStat.mode, size: srcStat.size });
+      plan.total = srcStat.size || 0;
+    }
+
+    const existing = await this._lstatOptional(dst);
+    if (existing && !overwrite) {
+      throw new SshError('SFTP_EXISTS', '目标已存在，如需覆盖请显式确认', { path: dst });
+    }
+    if (existing) await this.remove(dst, { recursive: true });
+
+    const count = { total: plan.total, files: plan.files.length, dirs: plan.dirs.length, skipped: plan.skipped.length };
+    if (typeof onPlan === 'function') await onPlan(count);
+
+    const abortIfAsked = () => {
+      if (signal?.aborted) throw new SshError('ABORTED', '已取消', { op: 'copy', path: dst });
+    };
+
+    let bytes = 0;
+    try {
+      for (const d of plan.dirs) {
+        abortIfAsked();
+        await this.mkdir(d.dst, { mode: d.mode });
+      }
+      for (const f of plan.files) {
+        abortIfAsked();
+        let last = -1;
+        bytes += await this._copyFile(f.src, f.dst, f.mode, (got) => {
+          // 64KB 一次，进度条既不会"一格一格跳"，也不会把事件本身变成瓶颈
+          if (got - last < 65536) return;
+          last = got;
+          if (typeof onProgress === 'function') onProgress(bytes + got, plan.total);
+        }, signal);
+        if (typeof onProgress === 'function') onProgress(bytes, plan.total);
+      }
+    } catch (e) {
+      // 半成品比失败更危险：清理掉已经写出去的那一份（顶层整棵树）
+      try {
+        await this.remove(dst, { recursive: true });
+      } catch {
+        /* 清理失败就留着，日志里能查到 */
+      }
+      throw e;
+    }
+
+    return { ok: true, from: src, path: dst, bytes, ...count };
+  }
+
+  /* 远端文件 → NAS 本地磁盘。
+   *
+   * 和 /api/sftp/download 的区别只有"写哪儿"：这条路不经过浏览器，所以
+   *   ① 大文件不受浏览器内存/标签页限制；
+   *   ② 落地路径是服务端算出来的，前端能直接写进传输记录——用户不会
+   *      再问"刚才那个文件到底存哪了"。
+   *
+   * 同名默认**不覆盖**，而是找 `名字 (1).ext`：下载是"另存一份"，静默盖掉
+   * 已有的文件比多一个序号危险得多。要覆盖必须显式传 overwrite。
+   */
+  async saveToLocal(localDir, remotePath, { overwrite = false, onPlan, onProgress, signal } = {}) {
+    const src = await this._resolvePath(remotePath);
+    const st = await this.stat(src);
+    if (st.type === 'dir') {
+      throw new SshError('SFTP_IS_DIR', '不能直接保存目录：请先打包，或进入目录逐个下载', { path: src });
+    }
+
+    const dir = pathResolve(String(localDir || ''));
+    await fsp.mkdir(dir, { recursive: true });
+    const dst = await this._localTarget(dir, pathBase(src), overwrite);
+    const size = st.size || 0;
+    if (typeof onPlan === 'function') await onPlan({ total: size, name: pathBase(dst), dir });
+
+    const rs = await this.openRead(src);
+    const ws = fsLocal.createWriteStream(dst, { mode: 0o644 });
+    const abort = () => {
+      try { rs.destroy(); } catch { /* ignore */ }
+      try { ws.destroy(); } catch { /* ignore */ }
+    };
+    signal?.addEventListener('abort', abort, { once: true });
+
+    let got = 0;
+    let last = 0;
+    rs.on('data', (chunk) => {
+      got += chunk.length;
+      // 64KB 一个事件：再密就是拿进度事件换吞吐了
+      if (got - last >= 65536) {
+        last = got;
+        onProgress?.(got, size);
+      }
+    });
+
+    try {
+      await pipeline(rs, ws);
+      onProgress?.(got, size);
+      return { ok: true, from: src, path: dst, name: pathBase(dst), bytes: got, size };
+    } catch (e) {
+      // 半截文件比明确失败危险：删掉再报错
+      await fsp.rm(dst, { force: true }).catch(() => {});
+      if (signal?.aborted) throw new SshError('ABORTED', '已取消', { op: 'save', path: src });
+      if (e instanceof SshError) throw e;
+      throw new SshError('SFTP_SAVE_FAILED', `保存到 NAS 失败：${e?.message || e}`, { path: src, to: dst });
+    } finally {
+      signal?.removeEventListener('abort', abort);
+    }
+  }
+
+  /** 本地落点：同名时依次试 `x (1).ext`、`x (2).ext`……最多 999 个。 */
+  async _localTarget(dir, name, overwrite) {
+    const ext = pathExt(name);
+    const stem = ext ? name.slice(0, -ext.length) : name;
+    const free = async (p) => !(await fsp.access(p).then(() => true, () => false));
+    if (overwrite) return pathJoin(dir, name);
+
+    let candidate = pathJoin(dir, name);
+    for (let i = 1; i <= 999; i += 1) {
+      // eslint-disable-next-line no-await-in-loop
+      if (await free(candidate)) return candidate;
+      candidate = pathJoin(dir, `${stem} (${i})${ext}`);
+    }
+    throw new SshError('SFTP_EXISTS', '同名文件太多，换一个保存目录', { path: pathJoin(dir, name) });
+  }
+
+
+  async _planCopy(srcDir, dstDir, plan, maxNodes) {
+    const queue = [{ src: srcDir, dst: dstDir }];
+    while (queue.length) {
+      const { src, dst } = queue.shift();
+      const st = await this._statOptional(src);
+      if (!st) { plan.skipped.push(src); continue; }
+      plan.dirs.push({ dst, mode: st.mode });
+      if (plan.files.length + plan.dirs.length > maxNodes) {
+        throw new SshError('SFTP_TOO_MANY', `目录内条目超过 ${maxNodes} 个，已中止（请分几次复制）`, { path: srcDir });
+      }
+
+      const items = await this._call('readdir', src);
+      for (const item of Array.isArray(items) ? items : []) {
+        const name = item?.filename;
+        if (!name || name === '.' || name === '..' || name.includes('/')) continue;
+        const childSrc = joinRemote(src, name);
+        const childDst = joinRemote(dst, name);
+        let attrs = describeAttrs(item.attrs || item);
+        if (attrs.type === 'symlink') {
+          const target = await this._statOptional(childSrc);
+          if (!target) { plan.skipped.push(childSrc); continue; }
+          attrs = target;
+        }
+        if (attrs.type === 'dir') {
+          queue.push({ src: childSrc, dst: childDst });
+        } else {
+          plan.files.push({ src: childSrc, dst: childDst, mode: attrs.mode, size: attrs.size || 0 });
+          plan.total += attrs.size || 0;
+        }
+      }
+    }
+  }
+
+  async _statOptional(p) {
+    try {
+      return describeAttrs(await this._call('stat', p));
+    } catch (e) {
+      if (e.code === 'SFTP_NOT_FOUND') return null;
+      throw e;
+    }
+  }
+
+  /** 单个文件的流式复制：两端都是同一条 SFTP 通道上的流，字节不落 NAS 磁盘。 */
+  async _copyFile(src, dst, mode, onChunk, signal) {
+    let bits = 0o644;
+    try {
+      bits = parseMode(mode ?? '644');
+    } catch {
+      /* 远端属性异常时用 644，不要把整单复制卡在权限位上 */
+    }
+
+    const rs = await this.openRead(src);
+    const ws = await this.openWrite(dst, { mode: bits, overwrite: false });
+    return new Promise((resolve, reject) => {
+      let got = 0;
+      let done = false;
+      const fail = (e) => {
+        if (done) return;
+        done = true;
+        try { rs.destroy(); } catch { /* ignore */ }
+        try { ws.destroy(); } catch { /* ignore */ }
+        reject(e);
+      };
+      rs.on('data', (chunk) => {
+        got += chunk.length;
+        onChunk?.(got);
+        if (signal?.aborted) fail(new SshError('ABORTED', '已取消', { op: 'copy', path: dst }));
+      });
+      rs.on('error', (e) => fail(mapSftpError(e, 'read', src)));
+      ws.on('error', (e) => fail(mapSftpError(e, 'write', dst)));
+      const finish = () => {
+        if (done) return;
+        done = true;
+        resolve(got);
+      };
+      ws.on('finish', finish);
+      ws.on('close', finish);
+      rs.pipe(ws);
+    });
   }
 
   async remove(p, { recursive = false } = {}) {

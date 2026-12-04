@@ -3,47 +3,64 @@
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
-<title>SSH 终端</title>
+<title>飞牛 SSH 终端</title>
+<link rel="icon" type="image/svg+xml" href="./logo.svg?v=0.1.21" />
 <link rel="stylesheet" href="./vendor/xterm.css" />
-<link rel="stylesheet" href="./app.css?v=0.2.4" />
+<link rel="stylesheet" href="./app.css?v=0.2.17" />
 </head>
 <body>
 <div class="app" id="app">
 
-  <!-- 顶部：服务器状态（连接信息 + 实时监控，对应 Finallyshell 的监控条） -->
+  <!-- 左上：主机信息 + 实时监控（对应 FinalShell 左侧的「系统信息」面板） -->
   <aside class="monitor" id="monitor">
     <div class="monitor-head">
       <span class="ip" id="m-ip">—</span>
+      <button type="button" class="link-btn" id="m-copy" title="复制 IP 地址">复制</button>
       <span class="tag" id="m-arch">—</span>
     </div>
-    <dl class="kv">
-      <div><dt>主机</dt><dd id="m-host">—</dd></div>
-      <div><dt>端口</dt><dd id="m-port">—</dd></div>
-      <div><dt>用户</dt><dd id="m-user">—</dd></div>
-      <div><dt>系统</dt><dd id="m-os">—</dd></div>
-      <div><dt>运行</dt><dd id="m-uptime">—</dd></div>
-      <div><dt>指纹</dt><dd id="m-fp" class="mono small">—</dd></div>
-    </dl>
-    <div class="m-metrics" id="m-metrics" hidden>
-      <div class="metric" title="CPU 使用率">
-        <span class="metric-label">CPU</span>
-        <span class="bar"><i id="bar-cpu"></i></span>
-        <span class="metric-val" id="val-cpu">—</span>
+
+    <div class="m-tabs" role="tablist" aria-label="主机信息">
+      <button type="button" class="m-tab is-active" data-mtab="sys" role="tab" aria-selected="true">系统信息</button>
+      <button type="button" class="m-tab" data-mtab="conn" role="tab" aria-selected="false">连接信息</button>
+    </div>
+
+    <div class="m-pane is-active" data-mpane="sys">
+      <!-- 顺序对齐 FinalShell：负载 → CPU → 内存 → 磁盘 -->
+      <div class="m-metrics" id="m-metrics" hidden>
+        <div class="metric metric-text" title="1 / 5 / 15 分钟平均负载">
+          <span class="metric-label">负载</span>
+          <span class="metric-val mono" id="val-load">—</span>
+        </div>
+        <div class="metric" title="CPU 使用率">
+          <span class="metric-label">CPU</span>
+          <span class="metric-val" id="val-cpu">—</span>
+          <span class="bar"><i id="bar-cpu"></i></span>
+        </div>
+        <div class="metric" title="内存占用 / 总量">
+          <span class="metric-label">内存</span>
+          <span class="metric-val" id="val-mem">—</span>
+          <span class="bar"><i id="bar-mem" class="c-mem"></i></span>
+        </div>
+        <div class="metric" title="根分区占用 / 总量">
+          <span class="metric-label">磁盘</span>
+          <span class="metric-val" id="val-disk">—</span>
+          <span class="bar"><i id="bar-disk" class="c-disk"></i></span>
+        </div>
       </div>
-      <div class="metric" title="内存占用 / 总量">
-        <span class="metric-label">内存</span>
-        <span class="bar"><i id="bar-mem"></i></span>
-        <span class="metric-val" id="val-mem">—</span>
-      </div>
-      <div class="metric" title="根分区占用 / 总量">
-        <span class="metric-label">磁盘</span>
-        <span class="bar"><i id="bar-disk"></i></span>
-        <span class="metric-val" id="val-disk">—</span>
-      </div>
-      <div class="metric" title="1 / 5 / 15 分钟平均负载">
-        <span class="metric-label">负载</span>
-        <span class="metric-val mono" id="val-load">—</span>
-      </div>
+      <dl class="kv kv-sys">
+        <div><dt>系统</dt><dd id="m-os">—</dd></div>
+        <div><dt>运行</dt><dd id="m-uptime">—</dd></div>
+      </dl>
+      <p class="m-empty" id="m-empty">连接后显示 CPU / 内存 / 磁盘</p>
+    </div>
+
+    <div class="m-pane" data-mpane="conn" hidden>
+      <dl class="kv">
+        <div><dt>主机</dt><dd id="m-host">—</dd></div>
+        <div><dt>端口</dt><dd id="m-port">—</dd></div>
+        <div><dt>用户</dt><dd id="m-user">—</dd></div>
+        <div><dt>指纹</dt><dd id="m-fp" class="mono small">—</dd></div>
+      </dl>
     </div>
   </aside>
 
@@ -54,59 +71,105 @@
         <button class="seg-btn is-active" data-tab="hosts">主机</button>
         <button class="seg-btn" data-tab="sessions">会话</button>
       </div>
-      <button class="icon-btn" id="btn-refresh" title="刷新">⟳</button>
+      <button class="icon-btn" id="btn-refresh" title="刷新主机列表" aria-label="刷新"><i class="ico i-refresh" aria-hidden="true"></i></button>
     </div>
 
     <div class="list" id="host-list"></div>
     <div class="list hidden" id="session-list"></div>
 
     <div class="sessions-foot">
-      <button class="primary block" id="btn-add-host">＋ 添加主机</button>
+      <button class="primary block" id="btn-add-host"><i class="ico i-plus" aria-hidden="true"></i>添加主机</button>
     </div>
   </aside>
 
   <!-- 右上：终端 -->
   <main class="terminal-wrap">
     <div class="term-bar">
+      <button class="icon-btn mobile-only" id="m-hosts" title="主机 / 会话" aria-label="打开主机与会话"><i class="ico i-menu" aria-hidden="true"></i></button>
       <span class="dot" id="conn-dot"></span>
       <span class="conn-text" id="conn-text">未连接</span>
       <span class="spacer"></span>
+      <button class="ghost sm mobile-only" id="m-panel" title="文件 / 传输 / 隧道 / 审计 / 命令">面板</button>
+      <button class="ghost sm" id="btn-cmd" title="命令输入栏（Ctrl+`），适合粘贴长命令"><i class="ico i-terminal" aria-hidden="true"></i>命令</button>
       <button class="ghost" id="btn-reconnect" hidden>重新连接</button>
       <button class="ghost" id="btn-close" hidden>关闭会话</button>
     </div>
     <div class="term-host" id="term"></div>
+
+    <!-- 命令输入栏：Enter 发送 / ↑↓ 历史 / Tab 补全。它是终端之外的一条独立输入线，
+         不抢 xterm 的键盘（监听只挂在 input 上），全屏程序里请直接用终端。 -->
+    <div class="cmd-bar" id="cmd-bar" hidden>
+      <span class="cmd-prompt" id="cmd-prompt">&gt;</span>
+      <!-- P1-D：相对路径的基准目录。跟随输入框发出的 cd 与 shell 的 OSC 7，
+           hover 可看完整路径；~/ 表示以家目录为准。 -->
+      <span class="cmd-cwd" id="cmd-cwd" title="相对路径以家目录为准">~/</span>
+      <!-- #8：输入即预览。ghost 是叠在输入框上的"灰字预演"，只显示不参与输入，
+           Enter 语义完全不变；按 Tab 才会真正落实成文本。 -->
+      <span class="cmd-field" id="cmd-field">
+        <input id="cmd-input" class="cmd-input" type="text" autocomplete="off"
+               autocapitalize="off" spellcheck="false"
+               placeholder="输入命令，Enter 发送 · ↑↓ 历史 · Tab 补全" />
+        <span class="cmd-ghost" id="cmd-ghost" aria-hidden="true" hidden></span>
+        <span class="cmd-mirror" id="cmd-mirror" aria-hidden="true"></span>
+      </span>
+      <span class="cmd-state" id="cmd-state" aria-live="polite"></span>
+      <button class="icon-btn" id="cmd-hist" title="历史命令（↑）" aria-label="历史命令"><i class="ico i-history" aria-hidden="true"></i></button>
+      <button class="icon-btn" id="cmd-complete" title="补全（Tab）" aria-label="补全命令或路径"><i class="ico i-complete" aria-hidden="true"></i></button>
+      <button class="ghost sm" id="cmd-run">发送</button>
+      <button class="icon-btn" id="cmd-hide" title="收起输入栏（Ctrl+`）" aria-label="收起输入栏"><i class="ico i-collapse" aria-hidden="true"></i></button>
+      <div class="cmd-pop" id="cmd-pop" hidden></div>
+    </div>
+
+    <!-- 移动端虚拟键盘工具条：pointerdown 抢在失焦前发送，避免软键盘收起。
+         Ctrl 是粘滞键，点一次后下一个字母按控制字符发出。 -->
+    <div class="vk-bar" id="vk-bar" aria-label="终端快捷按键">
+      <button type="button" class="vk-btn" data-key="esc">Esc</button>
+      <button type="button" class="vk-btn is-sticky" data-key="ctrl" aria-pressed="false">Ctrl</button>
+      <button type="button" class="vk-btn" data-key="ctrl-c">^C</button>
+      <button type="button" class="vk-btn" data-key="ctrl-d">^D</button>
+      <button type="button" class="vk-btn" data-key="tab">Tab</button>
+      <button type="button" class="vk-btn" data-key="up">↑</button>
+      <button type="button" class="vk-btn" data-key="down">↓</button>
+      <button type="button" class="vk-btn" data-key="left">←</button>
+      <button type="button" class="vk-btn" data-key="right">→</button>
+      <button type="button" class="vk-btn" data-key="pipe">|</button>
+      <button type="button" class="vk-btn" data-key="slash">/</button>
+      <button type="button" class="vk-btn" data-key="dash">-</button>
+      <button type="button" class="vk-btn" data-key="backspace">⌫</button>
+      <button type="button" class="vk-btn" data-key="enter">⏎</button>
+      <button type="button" class="vk-btn" data-key="cmd">命令</button>
+    </div>
   </main>
 
   <!-- 右下：文件面板（SFTP 双栏：左侧目录树 / 右侧文件表） -->
   <section class="panel" id="panel">
-    <div class="panel-tabs">
-      <button class="tab is-active" data-view="files">文件</button>
-      <button class="tab" data-view="transfers">传输<span class="tab-badge" id="xfer-badge" hidden>0</span></button>
-      <button class="tab" data-view="tunnels">隧道<span class="tab-badge" id="tunnel-badge" hidden>0</span></button>
-      <button class="tab" data-view="audit">审计</button>
-      <button class="tab" disabled>命令</button>
+    <div class="panel-tabs" role="tablist" aria-label="文件与监控">
+      <button class="tab is-active" data-view="files" role="tab"><i class="ico i-folder" aria-hidden="true"></i>文件</button>
+      <button class="tab" data-view="transfers" role="tab"><i class="ico i-transfer" aria-hidden="true"></i>传输<span class="tab-badge" id="xfer-badge" hidden>0</span></button>
+      <button class="tab" data-view="tunnels" role="tab"><i class="ico i-link" aria-hidden="true"></i>隧道<span class="tab-badge" id="tunnel-badge" hidden>0</span></button>
+      <button class="tab" data-view="audit" role="tab"><i class="ico i-clock" aria-hidden="true"></i>审计</button>
+      <button class="tab" data-view="quickcmd" role="tab"><i class="ico i-terminal" aria-hidden="true"></i>命令<span class="tab-badge" id="qc-badge" hidden>0</span></button>
       <span class="spacer"></span>
       <span class="files-sel" id="f-selinfo"></span>
-      <button class="icon-btn" id="files-expand" title="展开文件面板">⤢</button>
+      <button class="icon-btn" id="files-expand" title="展开文件面板" aria-label="展开文件面板"><i class="ico i-expand" aria-hidden="true"></i></button>
     </div>
 
     <div class="files" id="files">
       <div class="files-bar">
-        <button class="icon-btn" id="f-up" title="上一级（Backspace）">↑</button>
-        <button class="icon-btn" id="f-refresh" title="刷新（F5）">⟳</button>
-        <nav class="crumbs" id="f-crumbs"></nav>
-        <span class="spacer"></span>
-        <label class="ghost sm upload-label" id="f-upload-btn" title="上传文件，也可以直接把文件拖进右侧列表">
-          上传
-          <input type="file" id="f-file" multiple hidden />
-        </label>
-        <button class="ghost sm" id="f-mkdir">新建文件夹</button>
-        <button class="ghost sm" id="f-newfile">新建文件</button>
-        <button class="ghost sm" id="f-download" disabled>下载</button>
-        <button class="ghost sm" id="f-edit" disabled>编辑</button>
-        <button class="ghost sm" id="f-rename" disabled>重命名</button>
-        <button class="ghost sm" id="f-chmod" disabled>权限</button>
-        <button class="ghost sm danger-btn" id="f-remove" disabled>删除</button>
+        <button class="icon-btn" id="f-up" title="上一级（Backspace）" aria-label="上一级"><i class="ico i-up" aria-hidden="true"></i></button>
+        <nav class="crumbs" id="f-crumbs" aria-label="当前路径"></nav>
+        <button class="icon-btn" id="f-refresh" title="刷新（F5）" aria-label="刷新"><i class="ico i-refresh" aria-hidden="true"></i></button>
+        <span class="files-sep" aria-hidden="true"></span>
+        <button class="icon-btn upload-btn" id="f-upload-btn" title="上传到当前文件夹（本机文件或 NAS 上已有的文件）" aria-label="上传">
+          <i class="ico i-upload" aria-hidden="true"></i>
+        </button>
+        <button class="icon-btn" id="f-mkdir" title="新建文件夹"><i class="ico i-folder-plus" aria-hidden="true"></i></button>
+        <button class="icon-btn" id="f-newfile" title="新建文件"><i class="ico i-file-plus" aria-hidden="true"></i></button>
+        <button class="icon-btn" id="f-download" title="下载" disabled><i class="ico i-download" aria-hidden="true"></i></button>
+        <button class="icon-btn" id="f-edit" title="编辑" disabled><i class="ico i-edit" aria-hidden="true"></i></button>
+        <button class="icon-btn" id="f-rename" title="重命名" disabled><i class="ico i-rename" aria-hidden="true"></i></button>
+        <button class="icon-btn" id="f-chmod" title="权限" disabled><i class="ico i-key" aria-hidden="true"></i></button>
+        <button class="icon-btn danger-btn" id="f-remove" title="删除" disabled><i class="ico i-trash" aria-hidden="true"></i></button>
       </div>
 
       <div class="files-body">
@@ -115,7 +178,7 @@
           <table class="ftable" id="f-table">
             <thead>
               <tr>
-                <th data-sort="name" class="is-sort" data-dir="asc">名称</th>
+                <th data-sort="name" class="is-sort" data-dir="asc">文件名</th>
                 <th data-sort="size" class="num">大小</th>
                 <th data-sort="mtime">修改时间</th>
                 <th data-sort="mode">权限</th>
@@ -207,9 +270,46 @@
       <div class="au-foot"><span id="au-stat">—</span></div>
     </div>
 
+    <!-- 快捷命令：分组 + 拖拽排序 + ${param} 占位符 + 按主机归属 -->
+    <div class="qc-view" id="quickcmd-view" hidden>
+      <div class="qc-bar">
+        <select id="qc-host-filter" title="只看适用于当前主机的命令">
+          <option value="all">全部命令</option>
+          <option value="host">仅当前主机</option>
+        </select>
+        <span class="spacer"></span>
+        <label class="qc-target-wrap" title="发送到哪个会话；多个会话时可指定">
+          <span>发送到</span>
+          <select id="qc-target"></select>
+        </label>
+        <button class="ghost sm" id="qc-new"><i class="ico i-plus" aria-hidden="true"></i>新建</button>
+      </div>
+      <div class="qc-scroll">
+        <div class="qc-list" id="qc-list"></div>
+        <p class="placeholder qc-empty" id="qc-empty" hidden></p>
+      </div>
+      <div class="qc-foot"><span id="qc-stat">—</span><span class="spacer"></span><span class="qc-hint">点命令直接发送 · 拖动手柄排序</span></div>
+    </div>
+
     <div class="files-foot"><span id="f-status">未连接：先在左侧选择一台主机</span></div>
   </section>
+
+  <!-- 分隔条：位置由 layout.js 按实际渲染结果摆放。7px 命中区、3px 高亮线，
+       双击复位，聚焦后方向键微调（Shift 步长 ×4）。 -->
+  <div class="splitters" id="splitters">
+    <div class="splitter split-h" id="split-col" role="separator" aria-orientation="vertical"
+         aria-label="调整左栏宽度" tabindex="0" title="拖动调整左栏宽度 · 双击复位"></div>
+    <div class="splitter split-v" id="split-monitor" role="separator" aria-orientation="horizontal"
+         aria-label="调整信息面板高度" tabindex="0" title="拖动调整信息面板高度 · 双击复位"></div>
+    <div class="splitter split-v" id="split-panel" role="separator" aria-orientation="horizontal"
+         aria-label="调整文件面板高度" tabindex="0" title="拖动调整文件面板高度 · 双击复位"></div>
+    <div class="splitter split-h" id="split-tree" role="separator" aria-orientation="vertical"
+         aria-label="调整目录树宽度" tabindex="0" title="拖动调整目录树宽度 · 双击复位"></div>
+  </div>
 </div>
+
+<!-- 移动端点开抽屉/底部面板时的遮罩 -->
+<div class="mobile-scrim" id="mobile-scrim" hidden></div>
 
 <!-- 主机密钥确认 -->
 <div class="modal" id="hostkey-modal" hidden>
@@ -237,7 +337,7 @@
   <div class="modal-card editor">
     <div class="editor-head">
       <h2 id="host-modal-title">新建连接</h2>
-      <button type="button" class="icon-btn" id="host-close" title="关闭">✕</button>
+      <button type="button" class="icon-btn" id="host-close" title="关闭" aria-label="关闭"><i class="ico i-close" aria-hidden="true"></i></button>
     </div>
 
     <div class="editor-body">
@@ -453,7 +553,7 @@
       <button class="ghost sm" id="ed-download" title="下载到本地">下载</button>
       <button class="ghost sm" id="ed-reload" title="从远端重新读取">重新加载</button>
       <button class="primary sm" id="ed-save" disabled>保存</button>
-      <button class="icon-btn" id="ed-close" title="关闭（Esc）">✕</button>
+      <button class="icon-btn" id="ed-close" title="关闭（Esc）" aria-label="关闭"><i class="ico i-close" aria-hidden="true"></i></button>
     </div>
 
     <div class="ed-conflict" id="ed-conflict" hidden>
@@ -498,6 +598,85 @@
     <div class="modal-actions">
       <button type="button" class="ghost" id="nf-cancel">取消</button>
       <button type="button" class="primary" id="nf-ok">创建并编辑</button>
+    </div>
+  </div>
+</div>
+
+<!-- 上传：两种来源（本机 / NAS 上已有的文件）。
+     目标**永远是当前打开的文件夹**，和选中哪一行无关——"上传到选中的目录"
+     这种隐式跳转最容易传错地方。 -->
+<div class="modal modal-top" id="upload-modal" hidden>
+  <div class="modal-card up-card">
+    <h2>上传到 <span class="mono up-dst" id="up-dst">/</span></h2>
+    <p class="hint flat up-sub">目标就是当前打开的文件夹；选中某一行不会改变目标。</p>
+
+    <div class="up-tabs" role="tablist" aria-label="上传来源">
+      <button type="button" class="up-tab is-active" data-src="local" role="tab">本机文件</button>
+      <button type="button" class="up-tab" data-src="nas" role="tab">NAS 上的文件</button>
+    </div>
+
+    <div class="up-body" id="up-local">
+      <div class="up-pick">
+        <button type="button" class="ghost sm" id="up-choose">选择文件…</button>
+        <span class="up-tip" id="up-local-tip">可多选，也可以把文件拖到这里</span>
+        <input type="file" id="f-file" multiple hidden />
+      </div>
+      <ul class="up-list" id="up-local-list"></ul>
+    </div>
+
+    <div class="up-body" id="up-nas" hidden>
+      <div class="up-bar">
+        <button type="button" class="icon-btn" id="up-nas-up" title="上一级" aria-label="上一级"><i class="ico i-up" aria-hidden="true"></i></button>
+        <nav class="crumbs up-crumbs" id="up-nas-crumbs" aria-label="NAS 上的路径"></nav>
+        <button type="button" class="icon-btn" id="up-nas-refresh" title="刷新" aria-label="刷新"><i class="ico i-refresh" aria-hidden="true"></i></button>
+      </div>
+      <div class="up-nas-list" id="up-nas-list"></div>
+      <p class="up-tip" id="up-nas-tip">点头标选目录/文件，点名字进入目录。选中的文件会直接在 NAS 上复制，不经过这台电脑。</p>
+    </div>
+
+    <p class="up-msg" id="up-msg"></p>
+    <div class="up-foot">
+      <span class="up-sum" id="up-sum"></span>
+      <button type="button" class="ghost" id="up-cancel">取消</button>
+      <button type="button" class="primary" id="up-start">开始上传</button>
+    </div>
+  </div>
+</div>
+
+<!-- 下载：先选落点。NAS 上给完整路径，本机交给浏览器下载目录 -->
+<div class="modal modal-top" id="download-modal" hidden>
+  <div class="modal-card up-card dl-card">
+    <h2>下载 <span class="mono up-dst" id="dl-name">—</span></h2>
+    <p class="hint flat up-sub">先选存哪儿。存到 NAS 会给你完整路径，存到电脑交给浏览器。</p>
+
+    <div class="dl-opts" role="radiogroup" aria-label="保存到哪里">
+      <label class="dl-opt">
+        <input type="radio" name="dl-target" id="dl-t-nas" value="nas" checked />
+        <span class="dl-opt-text">
+          <span class="dl-opt-title">NAS 上</span>
+          <span class="dl-opt-desc">不经过这台电脑，完成后显示完整路径</span>
+        </span>
+      </label>
+      <label class="dl-opt">
+        <input type="radio" name="dl-target" id="dl-t-local" value="local" />
+        <span class="dl-opt-text">
+          <span class="dl-opt-title">这台电脑</span>
+          <span class="dl-opt-desc">交给浏览器，存到系统「下载」文件夹</span>
+        </span>
+      </label>
+    </div>
+
+    <div class="dl-dir-row" id="dl-dir-row">
+      <span class="dl-dir-label">保存到</span>
+      <input id="dl-dir" class="mono" spellcheck="false" autocomplete="off" />
+      <button type="button" class="ghost sm" id="dl-dir-reset" title="恢复默认目录">默认</button>
+    </div>
+
+    <p class="up-msg" id="dl-msg"></p>
+    <div class="up-foot">
+      <span class="up-sum" id="dl-sum"></span>
+      <button type="button" class="ghost" id="dl-cancel">取消</button>
+      <button type="button" class="primary" id="dl-start">保存到 NAS</button>
     </div>
   </div>
 </div>
@@ -554,6 +733,42 @@
   </div>
 </div>
 
+<!-- 快捷命令编辑 -->
+<div class="modal" id="qc-modal" hidden>
+  <div class="modal-card">
+    <h2 id="qc-modal-title">新建快捷命令</h2>
+    <div class="form-row">
+      <label class="row-label" for="qc-label">名称</label>
+      <input id="qc-label" placeholder="例：重启 nginx" autocomplete="off" />
+    </div>
+    <div class="form-row">
+      <label class="row-label" for="qc-command">命令</label>
+      <textarea id="qc-command" rows="4" spellcheck="false"
+        placeholder="systemctl restart nginx&#10;支持 ${参数} 占位符，发送前会逐个询问"></textarea>
+    </div>
+    <div class="form-row">
+      <label class="row-label" for="qc-group">分组</label>
+      <input id="qc-group" list="qc-groups" placeholder="不填则归入「未分组」" autocomplete="off" />
+      <datalist id="qc-groups"></datalist>
+    </div>
+    <div class="form-row">
+      <label class="row-label" for="qc-hosts">适用主机</label>
+      <select id="qc-hosts" multiple size="4" title="不选 = 所有主机都显示"></select>
+    </div>
+    <div class="form-row">
+      <label class="row-label" for="qc-note">备注</label>
+      <input id="qc-note" placeholder="选填：什么时候该用它" autocomplete="off" />
+    </div>
+    <p class="hint" id="qc-err" hidden></p>
+    <div class="editor-buttons">
+      <button type="button" class="ghost danger" id="qc-delete" hidden>删除</button>
+      <span class="spacer"></span>
+      <button type="button" class="ghost" id="qc-cancel">取消</button>
+      <button type="button" class="primary" id="qc-save">保存</button>
+    </div>
+  </div>
+</div>
+
 <!-- 隧道编辑 -->
 <div class="modal modal-top" id="tunnel-modal" hidden>
   <div class="modal-card small">
@@ -603,13 +818,19 @@
 
 <script src="./vendor/xterm.js"></script>
 <script src="./vendor/addon-fit.js"></script>
-<script src="./app.js?v=0.2.4"></script>
+<script src="./app.js?v=0.2.15"></script>
+<script src="./layout.js?v=0.1.0"></script>
 <script src="./highlight.js?v=0.2.2"></script>
 <script src="./transfer-core.js?v=0.2.3"></script>
-<script src="./transfers.js?v=0.2.4"></script>
+<script src="./transfers.js?v=0.2.5"></script>
 <script src="./editor.js?v=0.2.2"></script>
-<script src="./files.js?v=0.2.3"></script>
+<script src="./files.js?v=0.2.6"></script>
+<script src="./upload.js?v=0.1.1"></script>
+<script src="./download.js?v=0.1.0"></script>
 <script src="./tunnels.js?v=0.2.4"></script>
 <script src="./audit.js?v=0.2.4"></script>
+<script src="./cmdinput.js?v=0.2.12"></script>
+<script src="./quickcmd.js?v=0.2.5"></script>
+<script src="./mobile.js?v=0.2.7"></script>
 </body>
 </html>

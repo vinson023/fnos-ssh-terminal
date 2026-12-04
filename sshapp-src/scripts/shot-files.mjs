@@ -13,7 +13,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { WebSocket } from 'ws';
 
-import { HOME, makeFs, startFakeSsh } from './fake-sftp.mjs';
+import { HOME, NAS_DIR, makeFs, startFakeSsh } from './fake-sftp.mjs';
 import { CDP, launchChrome, sleep } from './cdp.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
@@ -27,6 +27,9 @@ const PROFILE = path.join(os.tmpdir(), `sshapp-chrome-files-${Date.now()}`);
 const UPLOAD_SRC = path.join(os.tmpdir(), `ui-上传-${Date.now()}.txt`);
 const DL_DIR = path.join(os.tmpdir(), 'sshapp-dl');
 const UPLOAD_BODY = '来自浏览器的一次真实上传\n第二行\n';
+// 「下载到 NAS」的落点（测试里换成临时目录，避免往真实 /vol1 写东西）
+const SAVE_ROOT = path.join(DATA_DIR, 'appshare');
+const SAVE_DIR = path.join(SAVE_ROOT, 'sshapp');
 
 const results = [];
 function check(name, cond, extra = '') {
@@ -37,7 +40,10 @@ function check(name, cond, extra = '') {
 function startApp() {
   const child = spawn(process.execPath, ['backend/server.js'], {
     cwd: SRC,
-    env: { ...process.env, PORT: String(APP_PORT), HOST: '127.0.0.1', DATA_DIR, ALLOW_ANON: '1' },
+    env: {
+      ...process.env, PORT: String(APP_PORT), HOST: '127.0.0.1', DATA_DIR, ALLOW_ANON: '1',
+      SSHAPP_SAVE_ROOT: SAVE_ROOT, SSHAPP_SAVE_DIR: SAVE_DIR,
+    },
     stdio: ['ignore', 'pipe', 'pipe'],
   });
   child.log = '';
@@ -202,22 +208,121 @@ async function main() {
   })`);
   check('选中文件后操作按钮解禁并显示详情', sel.dl === false && /readme\.md/.test(sel.info), sel.info);
 
+  // 下载先弹落点：默认 NAS，目录是服务端的 @appshare 应用目录
   await cdp.eval(`document.getElementById('f-download').click()`);
-  // 传输细节归「传输」页签（M2-04），文件面板这里只确认任务真的完成并落盘
+  await cdp.until(`!document.getElementById('download-modal').hidden`, 4000);
+  const dlDlg = await cdp.eval(`({
+    name: document.getElementById('dl-name').textContent,
+    nas: document.getElementById('dl-t-nas').checked,
+    dir: document.getElementById('dl-dir').value,
+    start: document.getElementById('dl-start').textContent.trim(),
+    dirRow: !document.getElementById('dl-dir-row').hidden,
+    sum: document.getElementById('dl-sum').textContent,
+  })`);
+  check('下载弹窗带上了文件名', dlDlg.name === 'readme.md', dlDlg.name);
+  check('默认落点是 NAS，保存目录给出 @appshare/sshapp',
+    dlDlg.nas && dlDlg.dir === SAVE_DIR && dlDlg.dirRow, `${dlDlg.dir}`);
+  check('按钮文案说清会发生什么（保存到 NAS）', dlDlg.start === '保存到 NAS', dlDlg.start);
+  fs.writeFileSync(path.join(ROOT, 'shots', '36-download-modal.png'), Buffer.from(
+    (await cdp.send('Page.captureScreenshot', { format: 'png' })).data, 'base64'));
+
+  // 切到「这台电脑」：目录行收起，只剩一句"系统下载文件夹"
+  await cdp.eval(`document.getElementById('dl-t-local').click()`);
+  const dlLocalUi = await cdp.eval(`({
+    dirRow: !document.getElementById('dl-dir-row').hidden,
+    start: document.getElementById('dl-start').textContent.trim(),
+    sum: document.getElementById('dl-sum').textContent.trim(),
+    nasActive: document.getElementById('dl-t-nas').closest('.dl-opt').classList.contains('is-active'),
+  })`);
+  check('选「这台电脑」后不再问目录，并说明去向',
+    !dlLocalUi.dirRow && /下载/.test(dlLocalUi.start) && /下载/.test(dlLocalUi.sum) && !dlLocalUi.nasActive,
+    `${dlLocalUi.start} / ${dlLocalUi.sum}`);
+
+  await cdp.eval(`document.getElementById('dl-start').click()`);
+  await cdp.until(`document.getElementById('download-modal').hidden`, 4000);
   await cdp.until(`window.TransferQueue.stats.done >= 1`, 10000, 60);
   await sleep(400);
   const dlRec = await cdp.eval(`window.TransferQueue.history.find((h) => h.kind === 'down')`);
-  check('下载进入传输队列并完成', dlRec && dlRec.status === 'done', dlRec ? `${dlRec.name}/${dlRec.got}B` : '无记录');
+  check('本机下载进入队列并完成', dlRec && dlRec.status === 'done', dlRec ? `${dlRec.name}/${dlRec.got}B` : '无记录');
+  check('本机下载写明去向（浏览器「下载」文件夹，不编路径）',
+    /下载/.test(dlRec?.note || ''), dlRec?.note);
   check('下载的文件真的落到了本地下载目录',
     fs.existsSync(path.join(DL_DIR, 'readme.md')), path.join(DL_DIR, 'readme.md'));
 
-  // ── 4. 真上传：给隐藏 input 塞文件，等列表刷新 ──
+  // 再下同一份，这次存到 NAS：落地路径必须能在传输记录里看到
+  await cdp.eval(`document.getElementById('f-download').click()`);
+  await cdp.until(`!document.getElementById('download-modal').hidden`, 4000);
+  await cdp.eval(`document.getElementById('dl-t-nas').click()`);
+  await cdp.eval(`document.getElementById('dl-start').click()`);
+  await cdp.until(`document.getElementById('download-modal').hidden`, 4000);
+  await cdp.until(`window.TransferQueue.history.some((h) => h.kind === 'save' && h.status === 'done')`, 15000, 60);
+  const saveRec = await cdp.eval(`window.TransferQueue.history.find((h) => h.kind === 'save')`);
+  const savePath = saveRec?.savedPath || '';
+  check('存到 NAS：完成并记住绝对落地路径',
+    saveRec?.status === 'done' && savePath.startsWith(SAVE_DIR), savePath);
+  check('存到 NAS 的文件真的在磁盘上（内容一致）',
+    savePath && fs.existsSync(savePath) && fs.readFileSync(savePath, 'utf8') === '# hello\n',
+    savePath && `${fs.readFileSync(savePath, 'utf8').length}B`);
+  check('传输记录里的路径可点击复制（不是一段死文本）',
+    await cdp.eval(`[...document.querySelectorAll('#tx-list .tx-sub')].some((n) => n.dataset.copy && n.classList.contains('is-copy'))`));
+
+  // ── 4. 上传按钮：目标永远是当前文件夹，来源在弹窗里选 ──
+  // 先选中一个目录再点上传：这是最容易被"上传到选中项"实现坑到的动作
+  await cdp.eval(`(() => {
+    const row = [...document.querySelectorAll('#f-rows tr')].find((r) => r.querySelector('.flabel')?.textContent === 'projects');
+    row.click();
+  })()`);
+  await cdp.eval(`document.getElementById('f-upload-btn').click()`);
+  await cdp.until(`!document.getElementById('upload-modal').hidden`, 4000);
+  const upState = await cdp.eval(`(() => {
+    const btn = document.getElementById('f-upload-btn');
+    const start = document.getElementById('up-start');
+    return {
+      dst: document.getElementById('up-dst').textContent,
+      bg: getComputedStyle(btn).backgroundColor,
+      color: getComputedStyle(btn).color,
+      tab: document.querySelector('.up-tab.is-active')?.dataset.src,
+      startDisabled: start.disabled,
+      startBg: getComputedStyle(start).backgroundColor,
+      startImg: getComputedStyle(start).backgroundImage,
+      startColor: getComputedStyle(start).color,
+    };
+  })()`);
+  check('上传弹窗的目标是当前文件夹（选中项目录也不改）', upState.dst === HOME, upState.dst);
+  check('上传按钮用蓝色图标区分，但常态不挂底色（不显得像一直被选中）',
+    upState.bg === 'rgba(0, 0, 0, 0)' && upState.color === 'rgb(22, 119, 255)', `${upState.bg} / ${upState.color}`);
+  check('「开始上传」默认就是蓝色主按钮（不是灰色禁用态）',
+    upState.startDisabled === false && /gradient|rgb\(/.test(upState.startImg), `${upState.startImg} / ${upState.startColor}`);
+  check('默认停在本机文件页签', upState.tab === 'local', upState.tab);
+
+  fs.writeFileSync(path.join(ROOT, 'shots', '15-upload.png'), Buffer.from(
+    (await cdp.send('Page.captureScreenshot', { format: 'png' })).data, 'base64'));
+
+  await cdp.eval(`document.getElementById('up-start').click()`);
+  const emptyHint = await cdp.eval(`({
+    msg: document.getElementById('up-msg').textContent,
+    open: !document.getElementById('upload-modal').hidden,
+  })`);
+  check('未选文件时给出可操作的提示，弹窗不关',
+    /先选文件/.test(emptyHint.msg) && emptyHint.open, emptyHint.msg);
+
+  // ── 5. 真上传：给隐藏 input 塞文件，列表里列出来，再点开始 ──
   const { root } = await cdp.send('DOM.getDocument');
   const { nodeId } = await cdp.send('DOM.querySelector', { nodeId: root.nodeId, selector: '#f-file' });
   await cdp.send('DOM.setFileInputFiles', { nodeId, files: [UPLOAD_SRC] });
+  await cdp.until(`document.querySelectorAll('#up-local-list .up-item').length === 1`, 5000);
+  const picked = await cdp.eval(`({
+    name: document.querySelector('#up-local-list .up-name')?.textContent,
+    sum: document.getElementById('up-sum').textContent,
+  })`);
+  check('选中的本机文件先列出来（可以反悔再改）',
+    picked.name === path.basename(UPLOAD_SRC) && /1 个文件/.test(picked.sum), `${picked.name} / ${picked.sum}`);
+
+  await cdp.eval(`document.getElementById('up-start').click()`);
+  await cdp.until(`document.getElementById('upload-modal').hidden`, 4000);
+  const uploadName = path.basename(UPLOAD_SRC);
   await cdp.until(`[...document.querySelectorAll('#f-rows tr .flabel')].some((n) => n.textContent === ${JSON.stringify(path.basename(UPLOAD_SRC))})`, 12000);
 
-  const uploadName = path.basename(UPLOAD_SRC);
   await cdp.until(`window.TransferQueue.history.some((h) => h.kind === 'up' && h.name === ${JSON.stringify(path.basename(UPLOAD_SRC))})`, 15000, 60);
   const upRec = await cdp.eval(`window.TransferQueue.history.find((h) => h.kind === 'up')`);
   const node = fsdb && (function find() {
@@ -234,8 +339,80 @@ async function main() {
   check('远端内容与本地文件逐字节一致', node && node.content.toString('utf8') === UPLOAD_BODY, node ? `${node.content.length}B` : '未找到');
   check('上传任务在队列里完成', upRec && upRec.status === 'done', upRec ? upRec.status : '无记录');
 
+  // ── 6. 从 NAS 上选一个已有文件复制过来（服务端复制，不经过本机） ──
+  await cdp.eval(`document.getElementById('f-upload-btn').click()`);
+  await cdp.until(`!document.getElementById('upload-modal').hidden`, 4000);
+  await cdp.eval(`document.querySelector('.up-tab[data-src="nas"]').click()`);
+  await cdp.until(`document.querySelectorAll('#up-nas-list .up-row').length > 0`, 8000);
+  const nasFirst = await cdp.eval(`({
+    crumb: document.getElementById('up-nas-crumbs').textContent,
+    rows: [...document.querySelectorAll('#up-nas-list .up-row-name')].slice(0, 4).map((n) => n.textContent),
+  })`);
+  check('NAS 页签默认停在 /vol1/1000（不是家目录）', nasFirst.crumb === '/vol1/1000' && nasFirst.rows.length > 0,
+    `${nasFirst.crumb} [${nasFirst.rows.join(',')}]`);
+  check('默认目录列的是 NAS 用户目录里的东西（downloads / photo / note.txt）',
+    ['downloads', 'photo', 'note.txt'].every((n) => nasFirst.rows.includes(n)), nasFirst.rows.join(','));
+  fs.writeFileSync(path.join(ROOT, 'shots', '35-upload-nas-default.png'), Buffer.from(
+    (await cdp.send('Page.captureScreenshot', { format: 'png' })).data, 'base64'));
+
+  // 关掉重开：默认目录要可预期，不能因为上次浏览过别处就停在那儿
+  await cdp.eval(`document.getElementById('up-cancel').click()`);
+  await cdp.until(`document.getElementById('upload-modal').hidden`, 4000);
+  await cdp.eval(`document.getElementById('f-upload-btn').click()`);
+  await cdp.until(`!document.getElementById('upload-modal').hidden`, 4000);
+  await cdp.eval(`document.querySelector('.up-tab[data-src="nas"]').click()`);
+  await cdp.until(`document.querySelectorAll('#up-nas-list .up-row').length > 0`, 8000);
+  const reopened = await cdp.eval(`document.getElementById('up-nas-crumbs').textContent`);
+  check('关掉重开 NAS 页签仍从 /vol1/1000 开始（不记上次浏览位置）', reopened === '/vol1/1000', reopened);
+  await cdp.eval(`(() => {
+    const row = [...document.querySelectorAll('#up-nas-list .up-row')].find((r) => r.querySelector('.up-row-name')?.textContent === 'downloads');
+    row.click();
+  })()`);
+  await cdp.until(`document.getElementById('up-nas-crumbs').textContent === '/vol1/1000/downloads'`, 8000);
+  check('从默认目录能继续往下走（面包屑到 downloads）', true);
+
+  await cdp.eval(`document.querySelector('#up-nas-crumbs .crumb').click()`);
+  await cdp.until(`document.getElementById('up-nas-crumbs').textContent === '/'`, 8000);
+  await cdp.eval(`(() => {
+    const row = [...document.querySelectorAll('#up-nas-list .up-row')].find((r) => r.querySelector('.up-row-name')?.textContent === 'tmp');
+    row.click();
+  })()`);
+  await cdp.until(`document.getElementById('up-nas-crumbs').textContent === '/tmp'`, 8000);
+  await cdp.eval(`(() => {
+    const row = [...document.querySelectorAll('#up-nas-list .up-row')].find((r) => r.querySelector('.up-row-name')?.textContent === 'keep.txt');
+    row.querySelector('.up-cb').click();
+  })()`);
+  const nasSel = await cdp.eval(`({
+    sum: document.getElementById('up-sum').textContent,
+    sel: document.querySelectorAll('#up-nas-list .up-row.is-sel').length,
+    dst: document.getElementById('up-dst').textContent,
+  })`);
+  check('NAS 侧勾选后显示汇总，并说明不经过本机',
+    nasSel.sel === 1 && /1 项/.test(nasSel.sum) && /不经过本机/.test(nasSel.sum), nasSel.sum);
+  check('切到 NAS 页签后目标路径不变', nasSel.dst === HOME, nasSel.dst);
+
+  fs.writeFileSync(path.join(ROOT, 'shots', '32-upload-nas.png'), Buffer.from(
+    (await cdp.send('Page.captureScreenshot', { format: 'png' })).data, 'base64'));
+
+  await cdp.eval(`document.getElementById('up-start').click()`);
+  await cdp.until(`document.getElementById('upload-modal').hidden`, 4000);
+  await cdp.until(`window.TransferQueue.history.some((h) => h.kind === 'copy' && h.status === 'done')`, 15000, 60);
+  const copyRec = await cdp.eval(`window.TransferQueue.history.find((h) => h.kind === 'copy')`);
+  const copied = (function find() {
+    const parts = `${HOME}/keep.txt`.split('/').filter(Boolean);
+    let cur = fsdb.root;
+    for (const p of parts) {
+      if (!cur || cur.type !== 'dir') return null;
+      cur = cur.children.get(p);
+    }
+    return cur;
+  })();
+  check('NAS 内复制进队列并完成', copyRec && copyRec.status === 'done', copyRec ? `${copyRec.name}/${copyRec.got}B` : '无记录');
+  check('复制出来的文件内容一致（不需要经过本机）', copied && copied.content.toString('utf8') === 'keep\n',
+    copied ? `${copied.content.length}B` : '未找到');
+
   shot = await cdp.send('Page.captureScreenshot', { format: 'png' });
-  fs.writeFileSync(path.join(ROOT, 'shots', '15-upload.png'), Buffer.from(shot.data, 'base64'));
+  fs.writeFileSync(path.join(ROOT, 'shots', '33-upload-done.png'), Buffer.from(shot.data, 'base64'));
 
   check('控制台无报错', cdp.logs.length === 0, cdp.logs.join(' | '));
   if (cdp.logs.length) console.log('\n--- 控制台 ---\n' + cdp.logs.join('\n'));

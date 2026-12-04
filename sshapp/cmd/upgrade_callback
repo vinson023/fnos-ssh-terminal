@@ -1,4 +1,12 @@
 #!/bin/bash
-# 升级后调用
-# 当前版本无需特权准备，直接返回成功。
+# 升级后调用：和安装一样保证共享目录存在（mkdir -p 幂等，老版本升上来也能补上）
+set -u
+# 回调是否被调用、以什么身份调用：排障时只看这一行
+echo "[$(date '+%F %T')] $(basename "$0") uid=$(id -u)" >> /tmp/sshapp-cb.log 2>/dev/null || true
+
+SHARE=/vol1/@appshare/sshapp
+mkdir -p "$SHARE" 2>/dev/null || true
+chown sshapp:sshapp "$SHARE" 2>/dev/null || chown sshapp "$SHARE" 2>/dev/null || true
+chmod 770 "$SHARE" 2>/dev/null || true
+
 exit 0

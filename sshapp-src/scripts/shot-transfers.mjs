@@ -95,10 +95,16 @@ async function shot(cdp, name) {
   fs.writeFileSync(path.join(ROOT, 'shots', name), Buffer.from(r.data, 'base64'));
 }
 
+/** 上传入口是弹窗：打开 → 塞文件 → 点「开始上传」 */
 async function setFiles(cdp, files) {
+  await cdp.eval(`document.getElementById('f-upload-btn').click()`);
+  await cdp.until(`!document.getElementById('upload-modal').hidden`, 5000);
   const { root } = await cdp.send('DOM.getDocument');
   const { nodeId } = await cdp.send('DOM.querySelector', { nodeId: root.nodeId, selector: '#f-file' });
   await cdp.send('DOM.setFileInputFiles', { nodeId, files });
+  await cdp.until(`document.querySelectorAll('#up-local-list .up-item').length === ${files.length}`, 5000);
+  await cdp.eval(`document.getElementById('up-start').click()`);
+  await cdp.until(`document.getElementById('upload-modal').hidden`, 5000);
 }
 
 async function main() {
@@ -174,6 +180,8 @@ async function main() {
 
   await setFiles(cdp, bigs);
   await cdp.until(`window.TransferQueue.stats.queued === 3`, 8000);
+  // 渲染是 rAF 节流的：stats 变了不等于 DOM 已经重画
+  await cdp.until(`document.querySelectorAll('#f-transfers .xfer').length === 3`, 5000);
   const queued = await stats(cdp);
   check('暂停时新任务只排队、不启动', queued.queued === 3 && queued.running === 0,
     `${queued.queued} 排队 / ${queued.running} 运行`);
@@ -236,6 +244,7 @@ async function main() {
   await cdp.until(`window.TransferQueue.stats.queued === 2`, 8000);
 
   // 最新入队的排在最上面，所以第一行是 c2.bin
+  await cdp.until(`document.querySelector('#tx-list .tx .tx-name')?.textContent === 'c2.bin'`, 5000);
   const first = await cdp.eval(`document.querySelector('#tx-list .tx .tx-name').textContent`);
   check('新任务排在最上面', first === 'c2.bin', first);
 
@@ -309,7 +318,12 @@ async function main() {
     const row = [...document.querySelectorAll('#f-rows tr')].find((r) => r.querySelector('.flabel')?.textContent === 'readme.md');
     row.click();
   })()`);
+  // 下载先弹落点：这里明确选「这台电脑」，避免上次记住的 NAS 落点影响断言
   await cdp.eval(`document.getElementById('f-download').click()`);
+  await cdp.until(`!document.getElementById('download-modal').hidden`, 5000);
+  await cdp.eval(`document.getElementById('dl-t-local').click()`);
+  await cdp.eval(`document.getElementById('dl-start').click()`);
+  await cdp.until(`document.getElementById('download-modal').hidden`, 5000);
   // 前面已经有 5 个完成（3 个大文件 + c1 + 重试成功的 flaky），下载完成是第 6 个
   await cdp.until(`window.TransferQueue.stats.done >= 6`, 15000, 60);
   const downRec = await cdp.eval(`window.TransferQueue.history.find((h) => h.kind === 'down')`);

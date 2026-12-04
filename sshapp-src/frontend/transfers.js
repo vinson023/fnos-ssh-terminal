@@ -95,6 +95,16 @@ window.TransferQueue = (() => {
     cancelled: '已取消',
   };
 
+  /* 三种任务：上传（本机→NAS）、复制（NAS 内→NAS）、下载（NAS→本机）。
+   * 复制不是"上传"，但方向同类（都是把东西放进某个远端目录），
+   * 用 ⇄ 区分开，免得和真上传混在一条时间线里分不清。 */
+  function kindMeta(kind) {
+    if (kind === 'down') return { ico: '↓', label: '下载到这台电脑' };
+    if (kind === 'save') return { ico: '⇩', label: '下载到 NAS' };
+    if (kind === 'copy') return { ico: '⇄', label: '服务端复制' };
+    return { ico: '↑', label: '上传' };
+  }
+
   function percentOf(job) {
     if (job.status === 'done') return 100;
     if (!job.size) return 0;
@@ -126,7 +136,7 @@ window.TransferQueue = (() => {
     line.append(name, pct);
 
     const bar = document.createElement('div');
-    bar.className = 'tx-bar';
+    bar.className = 'tx-meter';
     const fill = document.createElement('i');
     bar.appendChild(fill);
 
@@ -145,6 +155,17 @@ window.TransferQueue = (() => {
       status: '',
       refs: { ico, name, pct, fill, sub, act },
     };
+
+    // 点副标题上的路径即复制：少一次"手动选中一长串路径"
+    sub.addEventListener('click', (ev) => {
+      const p = sub.dataset.copy;
+      if (!p) return;
+      ev.stopPropagation();
+      window.copyPlainText?.(p).then(() => {
+        sub.classList.add('is-copied');
+        setTimeout(() => sub.classList.remove('is-copied'), 900);
+      }).catch?.(() => {});
+    });
 
     // 按钮用事件委托，行内不逐个绑（重试/移除/取消会随状态重建）
     act.addEventListener('click', (ev) => {
@@ -199,6 +220,8 @@ window.TransferQueue = (() => {
       bits.push(`完成 · ${fmtSize(job.size || job.got)}`);
       if (job.durMs) bits.push(`用时 ${fmtDur(job.durMs)}`);
       if (job.durMs && job.got) bits.push(`平均 ${fmtSpeed((job.got / job.durMs) * 1000)}`);
+      // 落在 NAS 上的任务，把真实路径直接写出来——这就是"文件去哪了"的答案
+      if (job.savedPath) bits.push(`已保存到 ${job.savedPath}`);
       if (job.note) bits.push(job.note);
     } else if (job.status === 'fail') {
       bits.push(`失败：${job.err || '未知错误'}`);
@@ -218,9 +241,10 @@ window.TransferQueue = (() => {
     row.el.classList.toggle('is-queued', job.status === 'queued');
     row.el.classList.toggle('is-restored', !!job.restored);
 
-    ico.textContent = job.kind === 'up' ? '↑' : '↓';
-    ico.title = job.kind === 'up' ? '上传' : '下载';
-    ico.classList.toggle('is-up', job.kind === 'up');
+    const km = kindMeta(job.kind);
+    ico.textContent = km.ico;
+    ico.title = km.label;
+    ico.classList.toggle('is-up', job.kind === 'up' || job.kind === 'save');
 
     name.textContent = job.name;
     name.title = job.path ? `${job.path}${job.path.endsWith(job.name) ? '' : '/' + job.name}` : job.name;
@@ -230,6 +254,15 @@ window.TransferQueue = (() => {
     fill.style.width = `${p.toFixed(1)}%`;
 
     sub.textContent = subTextOf(job, now);
+    if (job.savedPath && job.status === 'done') {
+      sub.dataset.copy = job.savedPath;
+      sub.classList.add('is-copy');
+      sub.title = `${job.savedPath}\n点击复制路径`;
+    } else {
+      delete sub.dataset.copy;
+      sub.classList.remove('is-copy');
+      sub.removeAttribute('title');
+    }
 
     if (row.status !== key) {
       row.status = key;
@@ -349,7 +382,7 @@ window.TransferQueue = (() => {
 
       const name = document.createElement('span');
       name.className = 'xfer-name';
-      name.textContent = `${job.kind === 'up' ? '↑' : '↓'} ${job.name}`;
+      name.textContent = `${kindMeta(job.kind).ico} ${job.name}`;
       name.title = job.name;
 
       const bar = document.createElement('span');
@@ -394,7 +427,7 @@ window.TransferQueue = (() => {
     });
   }
 
-  const VIEWS = ['files', 'transfers', 'tunnels', 'audit'];
+  const VIEWS = ['files', 'transfers', 'tunnels', 'audit', 'quickcmd'];
 
   function setView(name) {
     view = VIEWS.includes(name) ? name : 'files';
@@ -405,16 +438,19 @@ window.TransferQueue = (() => {
     const tx = el('transfers-view');
     const tn = el('tunnels-view');
     const au = el('audit-view');
+    const qc = el('quickcmd-view');
     const foot = document.querySelector('.files-foot');
     if (files) files.hidden = view !== 'files';
     if (tx) tx.hidden = view !== 'transfers';
     if (tn) tn.hidden = view !== 'tunnels';
     if (au) au.hidden = view !== 'audit';
+    if (qc) qc.hidden = view !== 'quickcmd';
     // 底部那行是文件面板的计数，切到别的页签还挂着会让人以为隧道只有 2 条
     if (foot) foot.hidden = view !== 'files';
     // 隧道页的轮询只在看得见时跑：切走就该停，否则后台每秒钟白打一次接口
     window.TunnelsPanel?.setVisible(view === 'tunnels');
     window.AuditPanel?.setVisible(view === 'audit');
+    if (view === 'quickcmd') window.QuickCmd?.onShow();
     schedule();
   }
 
@@ -428,6 +464,7 @@ window.TransferQueue = (() => {
       size: job.size,
       got: job.got,
       path: job.path,
+      savedPath: job.savedPath,
       status: job.status,
       note: job.note,
       err: job.err,
@@ -444,8 +481,8 @@ window.TransferQueue = (() => {
   queue.on((ev) => {
     if (ev.type === 'finish' && ev.job) {
       remember(ev.job);
-      // 上传成功后列表里的大小/时间变了，顺手刷一下当前目录
-      if (ev.job.kind === 'up' && ev.job.status === 'done') {
+      // 上传/复制成功后列表里的大小/时间变了，顺手刷一下当前目录
+      if (ev.job.status === 'done' && (ev.job.kind === 'up' || ev.job.kind === 'copy')) {
         window.FilesPanel?.refresh?.().catch?.(() => {});
       }
     }

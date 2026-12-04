@@ -54,6 +54,9 @@ window.AuditPanel = (() => {
     hostkey_trusted: ['信任主机密钥', 'sec'],
     access_denied: ['越权尝试', 'sec'],
     identity_denied: ['身份被拒', 'sec'],
+    session_input: ['向会话发送命令', 'session'],
+    shell_complete: ['补全请求', 'session'],
+    quickcommands_saved: ['保存快捷命令', 'config'],
     audit_export: ['导出审计', 'other'],
   };
 
@@ -61,11 +64,14 @@ window.AuditPanel = (() => {
     sessionId: '会话', hostId: '主机 ID', host: '主机', port: '端口', ip: '来源 IP',
     from: '来源', to: '目标', auth: '认证方式', via: '接入方式', size: '大小',
     mode: '权限', overwrite: '覆盖', recursive: '递归', removed: '删除数量',
+    bytes: '字节数', source: '来源', commands: '命令数', groups: '分组数', where: '入口', owner: '属主',
     created: '新建', term: '终端类型', encoding: '编码', hostKey: '主机指纹',
     fingerprint: '指纹', previous: '原指纹', owner: '属主', where: '入口',
     rows: '导出行数', truncated: '被截断', id: '隧道 ID', origin: '来源',
     signal: '信号', tunnel: '隧道', reason: '原因', raw: '原始标识',
     filter: '筛选条件', event: '事件',
+    kind: '补全类型', items: '候选数', dir: '目录', repeat: '合并次数',
+    envFiles: '环境配置数', envAliases: '别名数',
   };
 
   function meta(ev) {

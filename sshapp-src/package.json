@@ -1,6 +1,6 @@
 {
   "name": "sshapp",
-  "version": "0.1.0",
+  "version": "0.1.26",
   "private": true,
   "description": "fnOS SSH native app - P0-4 end-to-end proof",
   "type": "module",
@@ -8,7 +8,7 @@
   "scripts": {
     "start": "node backend/server.js",
     "smoke": "node scripts/smoke.mjs",
-    "test": "npm run test:unit && npm run test:hl && npm run test:xfer && npm run test:sftp && npm run test:tunnels && npm run test:tunnels-api && npm run test:audit && npm run test:audit-api && npm run test:ws && npm run test:attach && npm run test:cred && npm run test:id",
+    "test": "npm run test:unit && npm run test:hl && npm run test:xfer && npm run test:sftp && npm run test:tunnels && npm run test:tunnels-api && npm run test:audit && npm run test:audit-api && npm run test:shellkit && npm run test:quickcmd && npm run test:cmd-api && npm run test:ws && npm run test:attach && npm run test:cred && npm run test:id",
     "test:unit": "node scripts/test-proxy.mjs && node scripts/test-session-reclaim.mjs",
     "test:hl": "node scripts/test-highlight.mjs",
     "test:xfer": "node scripts/test-transfer.mjs",
@@ -21,13 +21,19 @@
     "test:reclaim": "node scripts/test-session-reclaim.mjs",
     "test:cred": "node scripts/test-credentials.mjs",
     "test:id": "node scripts/test-identity.mjs",
-    "verify:ui": "node scripts/shot-files.mjs && node scripts/shot-editor.mjs && node scripts/shot-transfers.mjs && node scripts/shot-tunnels.mjs && node scripts/shot-audit.mjs",
+    "verify:ui": "node scripts/shot-files.mjs && node scripts/shot-editor.mjs && node scripts/shot-transfers.mjs && node scripts/shot-tunnels.mjs && node scripts/shot-audit.mjs && node scripts/shot-cmd.mjs && node scripts/shot-mobile.mjs && node scripts/shot-layout.mjs",
     "verify:files": "node scripts/shot-files.mjs",
     "verify:editor": "node scripts/shot-editor.mjs",
     "verify:tunnels": "node scripts/shot-tunnels.mjs",
     "test:audit": "node scripts/test-audit.mjs",
     "test:audit-api": "node scripts/test-audit-api.mjs",
-    "verify:audit": "node scripts/shot-audit.mjs"
+    "verify:audit": "node scripts/shot-audit.mjs",
+    "test:shellkit": "node scripts/test-shellkit.mjs",
+    "test:quickcmd": "node scripts/test-quickcmd.mjs",
+    "test:cmd-api": "node scripts/test-cmd-api.mjs",
+    "verify:cmd": "node scripts/shot-cmd.mjs",
+    "verify:mobile": "node scripts/shot-mobile.mjs",
+    "verify:layout": "node scripts/shot-layout.mjs"
   },
   "dependencies": {
     "@xterm/addon-fit": "^0.10.0",

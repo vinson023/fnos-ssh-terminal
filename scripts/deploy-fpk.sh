@@ -50,5 +50,10 @@ $NAS run "if [ -d $BAK ]; then
   echo \"已恢复 \$(find /vol1/@appdata/sshapp/data -type f | wc -l) 个文件（备份保留在 $BAK）\"
 else echo '(无备份，跳过)'; fi"
 
+echo "==> 准备共享目录（下载到 NAS 的默认落点）"
+# /vol1/@appshare 是 root:root 000，应用安装回调以 sshapp 身份运行，自己 mkdir 一定 EACCES；
+# 这里用 root 补一次（幂等）。正式发布时要靠安装期的特权步骤，不能只依赖这一步。
+$NAS run 'mkdir -p /vol1/@appshare/sshapp && chown sshapp:sshapp /vol1/@appshare/sshapp && chmod 770 /vol1/@appshare/sshapp && ls -ld /vol1/@appshare/sshapp'
+
 echo "==> 状态"
 $NAS run 'appcenter-cli status sshapp 2>&1; echo "--- list ---"; appcenter-cli list 2>&1 | grep -i sshapp || true'

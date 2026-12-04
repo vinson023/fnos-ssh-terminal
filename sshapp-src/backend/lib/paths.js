@@ -46,6 +46,7 @@ export function userFiles(uid) {
     secrets: path.join(d, 'secrets.enc'),
     knownHosts: path.join(d, 'known_hosts.json'),
     audit: path.join(d, 'audit.log'),
+    quickcmd: path.join(d, 'quickcommands.json'),
     masterKey: path.join(d, 'master.key'),
   };
 }

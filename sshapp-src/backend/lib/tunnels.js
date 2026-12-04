@@ -55,9 +55,17 @@ export function explainTunnelError(err, spec = {}, side = 'listen') {
   const port = side === 'listen' ? spec.listenPort : spec.targetPort;
   const table = side === 'listen' ? LISTEN_ERRNO : TARGET_ERRNO;
 
+  // 远程转发（-R）：sshd 没能替我们监听，只回一句 "Unable to bind to host:port"。
+  // 原因可能是端口被占，也可能是 GatewayPorts/AllowTcpForwarding 的限制——两个都写出来。
+  if (/unable to bind to/i.test(msg)) {
+    return {
+      code: 'TUNNEL_BIND_REFUSED',
+      message: `远端服务器拒绝监听 ${host}:${port}（端口被占用，或 sshd 禁止远程转发）`,
+    };
+  }
   // sshd 侧的拒绝不是 errno：sshd_config 里 AllowTcpForwarding no 时，
   // 客户端只会收到一条 "administratively prohibited"，翻不出来用户就永远在猜。
-  if (/administratively prohibited|open failed|forwarding.*(denied|disabled)/i.test(msg)) {
+  if (/administratively prohibited|open failed|channel open failure|forwarding.*(denied|disabled)/i.test(msg)) {
     return {
       code: 'TUNNEL_REFUSED',
       message: '服务器拒绝了转发请求（sshd 的 AllowTcpForwarding / GatewayPorts 限制）',

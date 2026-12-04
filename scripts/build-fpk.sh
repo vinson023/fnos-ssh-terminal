@@ -9,8 +9,11 @@ PKG="$ROOT/sshapp"
 OUT="$ROOT/dist"
 
 echo "==> 清理运行时目录"
-rm -rf "$PKG/app/server"
+# 只清后端/前端源码，不动 node_modules：依赖由 npm install 维护，清空再拷
+# 没有意义（还慢），而按目录删除也避免一次删上千个文件。
 mkdir -p "$PKG/app/server"
+rm -rf "$PKG/app/server/backend" "$PKG/app/server/frontend"
+rm -f  "$PKG/app/server/package.json"
 
 echo "==> 复制运行时"
 cp -r "$SRC/backend"    "$PKG/app/server/"

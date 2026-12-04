@@ -1,0 +1,20 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1120 300" width="1120" height="300" role="img" aria-label="飞牛 SSH 终端">
+  <defs>
+    <linearGradient id="lk-bg" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#3d93ff"/>
+      <stop offset="1" stop-color="#1266e0"/>
+    </linearGradient>
+  </defs>
+
+  <g transform="translate(20 20)">
+    <rect width="260" height="260" rx="57" fill="url(#lk-bg)"/>
+    <path d="M85 87 L137 130 L85 173" fill="none" stroke="#ffffff" stroke-width="23"
+          stroke-linecap="round" stroke-linejoin="round"/>
+    <path d="M152 173 H194" stroke="#ffffff" stroke-width="23" stroke-linecap="round"/>
+  </g>
+
+  <text x="330" y="146" font-family="'PingFang SC','Hiragino Sans GB','Microsoft YaHei',sans-serif"
+        font-size="88" font-weight="700" fill="#0f1c2c" letter-spacing="2">飞牛 SSH 终端</text>
+  <text x="332" y="208" font-family="'SF Mono','Consolas','Menlo',monospace"
+        font-size="30" fill="#7a8694" letter-spacing="3">SSH WORKBENCH · NAS</text>
+</svg>

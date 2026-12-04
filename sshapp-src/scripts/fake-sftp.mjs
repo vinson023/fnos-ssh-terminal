@@ -16,6 +16,8 @@ const { Server, utils } = ssh2;
 const { STATUS_CODE } = utils.sftp;
 
 export const HOME = '/home/root';
+// NAS 上放用户数据的目录，也是上传弹窗 NAS 页签的默认起点
+export const NAS_DIR = '/vol1/1000';
 
 /* ═══════════════ 第二部分：内存 SFTP 服务端 ═══════════════ */
 
@@ -45,6 +47,13 @@ export function makeFs() {
   mkdir(HOME);
   mkdir('/tmp');
   mkdir('/etc');
+  // NAS 上的用户数据目录：上传弹窗 NAS 页签的默认起点
+  mkdir('/vol1');
+  mkdir(NAS_DIR);
+  mkdir(`${NAS_DIR}/downloads`);
+  write(`${NAS_DIR}/downloads/pkg.tgz`, 'fake tarball\n', 0o100644);
+  mkdir(`${NAS_DIR}/photo`);
+  write(`${NAS_DIR}/note.txt`, 'nas 用户目录\n', 0o100644);
   write('/etc/passwd', 'root:x:0:0:root:/root:/bin/sh\n', 0o100644);
   write('/home/root/readme.md', '# hello\n', 0o100644);
   write('/home/root/notes.txt', 'notes\n', 0o100600);
@@ -141,7 +150,18 @@ export function startFakeSsh(fsdb, { port = 18331, failTimes = {} } = {}) {
         sess.on('shell', (acceptShell) => {
           const stream = acceptShell();
           stream.write('FAKE-SHELL-READY\r\n');
-          stream.on('data', (d) => stream.write(d));
+          // 真 PTY 的 echoctl 会把控制字节显示成 ^X，不会把裸 ESC/DEL 回灌给终端。
+          // 原样回显一整串控制键会在 xterm 解析器里留下未闭合状态，测试里表现为
+          // "Parsing error"——那是假 SSH 的失真，不是产品缺陷。这里对齐真机行为。
+          stream.on('data', (d) => {
+            const out = [];
+            for (const b of d) {
+              if (b === 127) out.push(94, 63);          // DEL -> ^?
+              else if (b < 32 && b !== 10 && b !== 13 && b !== 9) out.push(94, b + 64);
+              else out.push(b);                          // 可打印 ASCII、UTF-8 高位字节、换行/回车/Tab
+            }
+            stream.write(Buffer.from(out));
+          });
         });
         // subsystem 请求是「会话通道」上的事件，不是 client 上的——
         // 挂错地方的表现就是 client.sftp() 永远收到 Channel open failure。

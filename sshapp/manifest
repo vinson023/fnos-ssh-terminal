@@ -1,6 +1,6 @@
 appname=sshapp
-version=0.1.10
-display_name=SSH 终端
+version=0.1.26
+display_name=飞牛 SSH 终端
 desc=飞牛 fnOS 上的 SSH 原生应用。所有 SSH 连接由 NAS 发起，浏览器只作操作界面。
 source=thirdparty
 platform=all
@@ -19,4 +19,4 @@ install_dep_apps=nodejs_v22
 desktop_uidir=ui
 desktop_applaunchname=sshapp.main
 
-changelog=首个版本：主机管理、终端会话、统一网关接入、HTTP/HTTPS 双协议。
+changelog=整体字号放大到 13px（移动端 14px）、工具栏图标 16px、终端 14px，对齐 FinalShell 的观感；图标改为真透明背景，桌面入口换成自己的「>_」标识。此前版本：上传按钮改为蓝色图标、悬停才亮；「添加主机」按钮居中并回调尺寸。

@@ -274,6 +274,9 @@ window.FilesPanel = (() => {
       name.className = 'fname';
       const icon = document.createElement('span');
       icon.className = `fi fi-${e.type}${e.broken ? ' is-broken' : ''}`;
+      // 按扩展名换图标底色（纯视觉）：配置文件/脚本/压缩包在长列表里一眼能分开
+      const dot = e.type === 'file' ? e.name.lastIndexOf('.') : -1;
+      if (dot > 0) icon.dataset.ext = e.name.slice(dot + 1).toLowerCase().slice(0, 8);
       name.appendChild(icon);
       const label = document.createElement('span');
       label.className = 'flabel';
@@ -405,7 +408,8 @@ window.FilesPanel = (() => {
     el('f-chmod').disabled = !hasSel;
     el('f-remove').disabled = !hasSel;
     el('f-edit').disabled = !hasSel || S.sel.type === 'dir';
-    el('f-upload-btn').classList.toggle('is-busy', S.busy);
+    // 没有会话/目录时上传真的不可用；有目录时它是蓝色主按钮，不是灰色禁用态
+    el('f-upload-btn').disabled = !S.sessionId || !S.path;
     el('f-newfile').disabled = !S.sessionId || !S.path;
 
     const s = el('f-selinfo');
@@ -438,7 +442,7 @@ window.FilesPanel = (() => {
     if (e.broken) return;
     if (e.type === 'file' || (e.type === 'symlink' && e.linkTarget)) {
       if (window.FileEditor) await window.FileEditor.open(e);
-      else download(e);
+      else openDownload(e);
     }
   }
 
@@ -549,26 +553,35 @@ window.FilesPanel = (() => {
     a.remove();
   }
 
-  function download(entry) {
-    if (!entry || entry.type === 'dir') return;
+  /** 走弹窗：先问落点（NAS / 本机），默认记住上次的选择。 */
+  function openDownload(entry) {
+    if (!entry || entry.type === 'dir') return false;
+    if (window.DownloadDialog?.open) return window.DownloadDialog.open(entry);
+    return downloadLocal(entry);
+  }
+
+  /** 真正的下载动作（本机）。脚本与「无弹窗」的降级路径仍直接调它。 */
+  function downloadLocal(entry) {
+    if (!entry || entry.type === 'dir') return false;
     if (!S.sessionId) {
       setStatus('未连接');
-      return;
+      return false;
     }
 
     if ((entry.size || 0) > DIRECT_DOWNLOAD_OVER) {
       nativeDownload(entry.path, entry.name);
-      setStatus(`已交给浏览器下载（${fmtSize(entry.size)}）`);
+      // 浏览器的保存路径页面拿不到，所以只说"下载目录 + 文件名"，不编路径
+      setStatus(`已交给浏览器下载：${entry.name}（系统「下载」文件夹）`);
       // 也记一条，否则历史里会缺一次"我明明下过"
       TransferQueue.enqueue({
         kind: 'down',
         name: entry.name,
         size: entry.size || 0,
         path: entry.path,
-        note: '交给浏览器下载',
+        note: '浏览器「下载」文件夹',
         run: () => ({ bytes: entry.size || 0, browser: true }),
       });
-      return;
+      return true;
     }
 
     TransferQueue.enqueue({
@@ -578,7 +591,31 @@ window.FilesPanel = (() => {
       path: entry.path,
       extra: { sessionId: S.sessionId, size: entry.size || 0 },
     });
-    setStatus(`已加入下载队列：${entry.name}`);
+    setStatus(`已加入下载队列：${entry.name} → 系统「下载」文件夹`);
+    return true;
+  }
+
+  /** 远端 → NAS 本地目录（服务端读流写盘，字节不经过浏览器）。 */
+  function saveToNas(entry, dir) {
+    if (!entry || entry.type === 'dir') return false;
+    if (!S.sessionId) {
+      setStatus('未连接');
+      return false;
+    }
+    const target = String(dir || '').trim();
+    if (!target) {
+      setStatus('先填一个 NAS 上的保存目录');
+      return false;
+    }
+    TransferQueue.enqueue({
+      kind: 'save',
+      name: entry.name,
+      size: entry.size || 0,
+      path: entry.path,
+      extra: { sessionId: S.sessionId, dir: target },
+    });
+    setStatus(`已加入下载队列：${entry.name} → ${target}`);
+    return true;
   }
 
   async function runDownload(job, ctx) {
@@ -608,21 +645,83 @@ window.FilesPanel = (() => {
     }
     // 中途被取消时不要落一个半截文件：abort 会让上面的 read() 抛 AbortError
     saveBlob(new Blob(chunks, { type: 'application/octet-stream' }), job.name);
-    return { bytes: got };
+    // 浏览器不会把真实保存路径告诉页面：只写"下载文件夹"，不编路径。
+    // 注意 finish() 会用**返回值**里的 note 覆盖 job.note，所以从返回值带出去。
+    return { bytes: got, note: '系统「下载」文件夹' };
   }
 
-  function uploadFiles(fileList) {
+  /** 下载到 NAS：服务端写盘，响应是 NDJSON（plan / progress / done / error）。
+   *
+   * done 里带**实际落地路径**（同名会被改成 `名字 (1).ext`），存到 job.savedPath
+   * 上，传输列表和刷新后的历史都能直接显示——这就是"文件到底去哪了"的答案。
+   */
+  async function runSave(job, ctx) {
+    const extra = job.extra || {};
+    if (!extra.sessionId) {
+      throw Object.assign(new Error('会话已断开，请重新连接后再下载'), { code: 'SESSION_NOT_FOUND' });
+    }
+    const r = await fetch(`${BASE}api/sftp/save-to-nas`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ sessionId: extra.sessionId, path: job.path, dir: extra.dir }),
+      signal: ctx.signal,
+    });
+    if (!r.ok) {
+      const j = await r.json().catch(() => ({}));
+      throw fail(j, r.status);
+    }
+
+    let done = null;
+    const reader = r.body.getReader();
+    const dec = new TextDecoder();
+    let buf = '';
+    for (;;) {
+      const { done: end, value } = await reader.read();
+      if (end) break;
+      buf += dec.decode(value, { stream: true });
+      let i = buf.indexOf('\n');
+      while (i >= 0) {
+        const line = buf.slice(0, i).trim();
+        buf = buf.slice(i + 1);
+        i = buf.indexOf('\n');
+        if (!line) continue;
+        let ev;
+        try {
+          ev = JSON.parse(line);
+        } catch {
+          continue;
+        }
+        if (ev.type === 'plan') {
+          if (ev.name) job.name = ev.name;     // 同名自动改名时，列表里显示真实名字
+          if (ev.total) ctx.setTotal(ev.total);
+        } else if (ev.type === 'progress') {
+          ctx.progress(ev.got);
+        } else if (ev.type === 'done') {
+          done = ev;
+          job.savedPath = ev.path;
+        } else if (ev.type === 'error') {
+          throw fail(ev, 500);
+        }
+      }
+    }
+    if (!done) {
+      throw Object.assign(new Error('保存中断（连接已断开）'), { code: 'NETWORK' });
+    }
+    return { bytes: done.bytes, savedPath: done.path };
+  }
+
+  function uploadFiles(fileList, targetDir) {
     if (!S.sessionId) {
       setStatus('未连接');
-      return;
+      return false;
     }
-    if (!S.path) {
+    const dir = targetDir || S.path;
+    if (!dir) {
       setStatus('先打开一个目录再上传');
-      return;
+      return false;
     }
     const files = Array.from(fileList || []);
-    if (!files.length) return;
-    const dir = S.path;
+    if (!files.length) return false;
     const sessionId = S.sessionId;
 
     for (const file of files) {
@@ -637,6 +736,7 @@ window.FilesPanel = (() => {
     setStatus(files.length === 1
       ? `已加入上传队列：${files[0].name}`
       : `已加入上传队列：${files.length} 个文件`);
+    return true;
   }
 
   function sendUpload(job, ctx, overwrite) {
@@ -696,8 +796,119 @@ window.FilesPanel = (() => {
     }
   }
 
+  /* ── 服务端复制：NAS 上已有的文件直接复制进目标目录 ──
+   *
+   * 和 upload 的区别只有一个：字节不经过浏览器。所以后端回的是 NDJSON
+   * （一行一个事件）——复制可能要跑几分钟，中间必须有真实进度。
+   */
+  function copyRemote(paths, targetDir) {
+    if (!S.sessionId) {
+      setStatus('未连接');
+      return false;
+    }
+    const dir = targetDir || S.path;
+    if (!dir) {
+      setStatus('先打开一个目录再上传');
+      return false;
+    }
+    const list = Array.from(paths || []).filter(Boolean);
+    if (!list.length) return false;
+    const sessionId = S.sessionId;
+
+    for (const from of list) {
+      TransferQueue.enqueue({
+        kind: 'copy',
+        name: baseName(from),
+        size: 0,
+        path: dir,
+        extra: { from, dir, sessionId },
+      });
+    }
+    setStatus(list.length === 1
+      ? `已加入复制队列：${baseName(list[0])}`
+      : `已加入复制队列：${list.length} 项`);
+    return true;
+  }
+
+  async function runCopy(job, ctx) {
+    const extra = job.extra || {};
+    if (!extra.from || !extra.dir) {
+      throw Object.assign(new Error('任务信息不完整，请重新选择'), { code: 'CANCELLED' });
+    }
+    let overwrite = extra.overwrite === true;
+    for (;;) {
+      if (ctx.signal.aborted) {
+        throw Object.assign(new Error('已取消'), { code: 'ABORTED', name: 'AbortError' });
+      }
+      try {
+        return await sendCopy(job, ctx, overwrite);
+      } catch (e) {
+        if (e.code !== 'SFTP_EXISTS') throw e;
+        const ok = await confirmDialog('目标已存在', `目标目录里已有「${job.name}」，要覆盖它吗？`, '覆盖');
+        if (!ok) throw Object.assign(new Error('已跳过（同名）'), { code: 'CANCELLED' });
+        overwrite = true;
+      }
+    }
+  }
+
+  async function sendCopy(job, ctx, overwrite) {
+    const { from, dir, sessionId } = job.extra || {};
+    const r = await fetch(`${BASE}api/sftp/copy`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ sessionId, from, toDir: dir, overwrite }),
+      signal: ctx.signal,
+    });
+    if (!r.ok) {
+      const j = await r.json().catch(() => ({}));
+      throw fail(j, r.status);
+    }
+
+    let done = null;
+    const handle = (line) => {
+      if (!line) return;
+      let ev;
+      try {
+        ev = JSON.parse(line);
+      } catch {
+        return; // 半行/坏行：丢掉等下一条，不要因为一行脏数据把整单复制判死
+      }
+      if (ev.type === 'plan') {
+        if (ev.total) ctx.setTotal(ev.total);
+        if (ev.skipped) ctx.note(`跳过 ${ev.skipped} 个断开的符号链接`);
+      } else if (ev.type === 'progress') {
+        if (ev.total) ctx.setTotal(ev.total);
+        ctx.progress(ev.got);
+      } else if (ev.type === 'done') {
+        done = ev;
+      } else if (ev.type === 'error') {
+        throw fail(ev, 500);
+      }
+    };
+
+    const reader = r.body.getReader();
+    const dec = new TextDecoder();
+    let buf = '';
+    for (;;) {
+      const { done: end, value } = await reader.read();
+      if (end) break;
+      buf += dec.decode(value, { stream: true });
+      let i;
+      while ((i = buf.indexOf('\n')) >= 0) {
+        const line = buf.slice(0, i).trim();
+        buf = buf.slice(i + 1);
+        handle(line);
+      }
+    }
+    if (buf.trim()) handle(buf.trim());
+    if (!done) throw Object.assign(new Error('复制中断（连接已断开）'), { code: 'NETWORK' });
+    return { bytes: done.bytes || 0 };
+  }
+
   TransferQueue.register('down', runDownload);
+  TransferQueue.register('save', runSave);
   TransferQueue.register('up', runUpload);
+  TransferQueue.register('copy', runCopy);
 
   /* ── 事件绑定 ───────────────────────────── */
 
@@ -706,16 +917,14 @@ window.FilesPanel = (() => {
     el('f-refresh').onclick = () => refresh();
     el('f-mkdir').onclick = () => mkdir();
     el('f-newfile').onclick = () => newFile();
-    el('f-download').onclick = () => download(S.sel);
+    el('f-download').onclick = () => openDownload(S.sel);
     el('f-edit').onclick = () => openEntry(S.sel);
     el('f-rename').onclick = () => rename();
     el('f-chmod').onclick = () => chmod();
     el('f-remove').onclick = () => remove();
 
-    el('f-file').onchange = (ev) => {
-      uploadFiles(ev.target.files);
-      ev.target.value = ''; // 允许连续选同一个文件
-    };
+    // 上传不会"传到选中的那一行"：目标固定是当前文件夹，来源在弹窗里选
+    el('f-upload-btn').onclick = () => window.UploadDialog?.open?.();
 
     document.querySelectorAll('#f-table thead th').forEach((th) => {
       th.onclick = () => {
@@ -776,10 +985,14 @@ window.FilesPanel = (() => {
   }
 
   function setExpanded(on) {
+    const changed = S.expanded !== on;
     S.expanded = on;
     el('app').classList.toggle('files-open', on);
     el('files-expand').textContent = on ? '⤡' : '⤢';
     el('files-expand').title = on ? '收起文件面板' : '展开文件面板';
+    // 高度统一由 layout.js 的 --row-panel 管：不然「展开」会把手动拖出来的
+    // 高度冲掉，而手动拖动又会让「收起」回收不了。
+    if (changed) window.Layout?.expandPanel?.(on);
     // 终端尺寸变了，xterm 必须重新 fit，否则显示区与 pty 的行列对不上
     setTimeout(() => {
       try {
@@ -802,7 +1015,10 @@ window.FilesPanel = (() => {
       return S.sessionId;
     },
     setStatus,
-    download,
+    download: downloadLocal,
+    downloadLocal,
+    openDownload,
+    saveToNas,
     /** 编辑器新建/保存后，把那一行选中，省得用户再找一遍 */
     reveal(path) {
       const e = S.entries.find((x) => x.path === path);
@@ -822,6 +1038,16 @@ window.FilesPanel = (() => {
     },
     get path() {
       return S.path;
+    },
+    /** 上传弹窗要的上下文：往哪传、传到哪、从哪开始浏览 NAS */
+    current() {
+      return { sessionId: S.sessionId, path: S.path, home: S.home };
+    },
+    uploadFiles,
+    copyRemote,
+    /** NAS 文件选择器要列目录；和文件面板用同一套分页拉全量逻辑 */
+    listRemote(dir) {
+      return listAll(dir);
     },
   };
 })();

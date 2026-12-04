@@ -28,6 +28,9 @@ const SRC = path.resolve(HERE, '..');
 const APP_PORT = 18126;
 const SSH_PORT = 18331;
 const DATA_DIR = path.join(os.tmpdir(), `sshapp-sftp-${Date.now()}`);
+// 「下载到 NAS」的落点：测试里换成临时目录，顺带把允许根也换掉
+const SAVE_ROOT = path.join(DATA_DIR, 'appshare');
+const SAVE_DIR = path.join(SAVE_ROOT, 'sshapp');
 
 const results = [];
 function check(name, cond, extra = '') {
@@ -127,6 +130,8 @@ function startApp() {
       SFTP_MAX_DOWNLOAD_BYTES: '4096',
       // 编辑器上限也设小，免得测试为了造 2MB 文件跑一遍大内存拷贝
       EDITOR_MAX_BYTES: '65536',
+      SSHAPP_SAVE_ROOT: SAVE_ROOT,
+      SSHAPP_SAVE_DIR: SAVE_DIR,
     },
     stdio: ['ignore', 'pipe', 'pipe'],
   });
@@ -737,6 +742,125 @@ async function main() {
     const auditPath = path.join(DATA_DIR, 'users', 'poc', 'audit.log');
     const log = fs.existsSync(auditPath) ? fs.readFileSync(auditPath, 'utf8') : '';
     check('上传/下载写入审计', /sftp_upload/.test(log) && /sftp_download/.test(log), `${log.split('\n').filter(Boolean).length} 行`);
+  }
+
+  /* ── 服务端复制：NAS 上的文件直接复制到目标目录 ──
+   *
+   * 这条路径的要点不是"能复制"，而是：
+   *   ① 字节不经过浏览器（这里无法直接断言，但响应体只有事件行、没有文件内容）；
+   *   ② 进度是真实的（plan 给出总字节数，progress 单调递增，done 收尾）；
+   *   ③ 同名不静默覆盖；
+   *   ④ 失败不留半成品。
+   */
+  const copy = (from, toDir, extra = {}) =>
+    api('POST', '/api/sftp/copy', { sessionId, from, toDir, ...extra });
+  const events = (text) => text.split('\n').map((l) => l.trim()).filter(Boolean)
+    .map((l) => { try { return JSON.parse(l); } catch { return null; } })
+    .filter(Boolean);
+
+  {
+    fsdb.write('/tmp/copy-src.txt', 'copy me 复制\n', 0o100640);
+    const r = await copy('/tmp/copy-src.txt', '/home/root');
+    const ev = events(r.text);
+    const plan = ev.find((e) => e.type === 'plan');
+    const done = ev.find((e) => e.type === 'done');
+    check('复制文件：200 + NDJSON 事件流（plan/progress/done）',
+      r.status === 200 && !!plan && !!done, `${r.status} ${ev.map((e) => e.type).join(',')}`);
+    check('响应体只有事件行，没有文件内容（字节不经过浏览器）',
+      !r.text.includes('copy me'), r.text.slice(0, 160));
+    check('plan 先给总字节数（进度条有真实分母）', plan?.total === Buffer.byteLength('copy me 复制\n'), String(plan?.total));
+    check('done 回报落地路径与字节数', done?.path === '/home/root/copy-src.txt' && done?.bytes === plan?.total, JSON.stringify(done));
+    const back = await api('GET', `/api/sftp/read-text${q('&path=%2Fhome%2Froot%2Fcopy-src.txt')}`);
+    check('复制后内容一致', back.json?.text === 'copy me 复制\n', JSON.stringify(back.json?.text));
+  }
+  {
+    const r = await copy('/tmp/copy-src.txt', '/home/root');
+    check('目标同名 → 409 SFTP_EXISTS（不静默覆盖）', r.status === 409 && r.json?.code === 'SFTP_EXISTS', r.text.slice(0, 120));
+    const back = await api('GET', `/api/sftp/read-text${q('&path=%2Fhome%2Froot%2Fcopy-src.txt')}`);
+    check('撞名被拒时原文件一个字节没动', back.json?.text === 'copy me 复制\n', JSON.stringify(back.json?.text));
+  }
+  {
+    fsdb.write('/tmp/copy-src.txt', '被覆盖\n', 0o100600);
+    const r = await copy('/tmp/copy-src.txt', '/home/root', { overwrite: true });
+    check('overwrite=true 才覆盖', r.status === 200, r.text.slice(0, 120));
+    const back = await api('GET', `/api/sftp/read-text${q('&path=%2Fhome%2Froot%2Fcopy-src.txt')}`);
+    check('覆盖后读到的是新内容', back.json?.text === '被覆盖\n', JSON.stringify(back.json?.text));
+    check('覆盖时沿用源文件权限 600', back.json?.mode === '600', back.json?.mode);
+  }
+  {
+    // 目录递归：子目录、子文件、总字节数都要对
+    fsdb.mkdir('/tmp/copytree');
+    fsdb.mkdir('/tmp/copytree/sub');
+    fsdb.write('/tmp/copytree/a.txt', 'aaa\n');
+    fsdb.write('/tmp/copytree/sub/b.txt', 'bbbb\n');
+    fsdb.mkdir('/home/root/dst');
+    const r = await copy('/tmp/copytree', '/home/root/dst');
+    const done = events(r.text).find((e) => e.type === 'done');
+    check('复制目录：文件数与目录数都对', r.status === 200 && done?.files === 2 && done?.dirs === 2, JSON.stringify(done));
+    check('目录复制的总字节数正确（4+5 字节）', done?.bytes === 9, String(done?.bytes));
+    const a = await api('GET', `/api/sftp/read-text${q('&path=%2Fhome%2Froot%2Fdst%2Fcopytree%2Fa.txt')}`);
+    const b = await api('GET', `/api/sftp/read-text${q('&path=%2Fhome%2Froot%2Fdst%2Fcopytree%2Fsub%2Fb.txt')}`);
+    check('子目录里的文件也复制到了', a.json?.text === 'aaa\n' && b.json?.text === 'bbbb\n',
+      `${JSON.stringify(a.json?.text)}/${JSON.stringify(b.json?.text)}`);
+  }
+  {
+    const self = await copy('/tmp/copytree', '/tmp/copytree');
+    check('复制到自己的子目录 → 400', self.status === 400 && self.json?.code === 'SFTP_PATH_INVALID', self.text.slice(0, 120));
+    const notDir = await copy('/tmp/copytree', '/tmp/copy-src.txt');
+    check('目标不是目录 → 400 SFTP_NOT_A_DIR', notDir.status === 400 && notDir.json?.code === 'SFTP_NOT_A_DIR', notDir.text.slice(0, 120));
+    const missing = await copy('/tmp/no-such-file', '/tmp');
+    check('源不存在 → 404 SFTP_NOT_FOUND', missing.status === 404 && missing.json?.code === 'SFTP_NOT_FOUND', missing.text.slice(0, 120));
+    const noDir = await copy('/tmp/copytree', '/tmp/nope-dir');
+    check('目标目录不存在 → 404', noDir.status === 404 && noDir.json?.code === 'SFTP_NOT_FOUND', noDir.text.slice(0, 120));
+  }
+  {
+    const auditPath = path.join(DATA_DIR, 'users', 'poc', 'audit.log');
+    const log = fs.existsSync(auditPath) ? fs.readFileSync(auditPath, 'utf8') : '';
+    check('服务端复制写入审计（from/to/bytes）', /sftp_copy/.test(log), `${log.split('\n').filter(Boolean).length} 行`);
+  }
+
+  /* ── 下载到 NAS：远端 → 服务端磁盘，带真实落地路径 ── */
+  {
+    const sd = await api('GET', '/api/sftp/save-dir');
+    check('save-dir 返回默认保存目录', sd.status === 200 && sd.json?.dir === SAVE_DIR, JSON.stringify(sd.json));
+
+    fsdb.write('/tmp/save-me.txt', 'save to nas 内容\n');
+    const r = await api('POST', '/api/sftp/save-to-nas', {
+      sessionId, path: '/tmp/save-me.txt', dir: SAVE_DIR,
+    });
+    const ev = events(r.text);
+    const plan = ev.find((e) => e.type === 'plan');
+    const done = ev.find((e) => e.type === 'done');
+    check('保存到 NAS：200 + NDJSON（plan → done）',
+      r.status === 200 && !!plan && !!done, `${r.status} ${ev.map((e) => e.type).join(',')}`);
+    check('plan 给出总字节数', plan?.total === Buffer.byteLength('save to nas 内容\n'), String(plan?.total));
+    check('done 回报绝对落地路径', done?.path === path.join(SAVE_DIR, 'save-me.txt'), done?.path);
+
+    const local = fs.existsSync(done?.path || '') ? fs.readFileSync(done.path, 'utf8') : null;
+    check('文件真的写到了 NAS 本地磁盘，内容一致', local === 'save to nas 内容\n', JSON.stringify(local));
+
+    const again = events((await api('POST', '/api/sftp/save-to-nas', {
+      sessionId, path: '/tmp/save-me.txt', dir: SAVE_DIR,
+    })).text).find((e) => e.type === 'done');
+    check('同名不覆盖，自动改名成「save-me (1).txt」',
+      again?.name === 'save-me (1).txt' && fs.existsSync(again.path), again?.path);
+
+    const outside = await api('POST', '/api/sftp/save-to-nas', {
+      sessionId, path: '/tmp/save-me.txt', dir: '/tmp/evil',
+    });
+    check('保存目录越出 SSHAPP_SAVE_ROOT → 400', outside.status === 400 && outside.json?.code === 'BAD_REQUEST',
+      outside.text.slice(0, 120));
+
+    const dirSrc = await api('POST', '/api/sftp/save-to-nas', {
+      sessionId, path: '/tmp/copytree', dir: SAVE_DIR,
+    });
+    check('目录不能直接保存 → 400 SFTP_IS_DIR', dirSrc.status === 400 && dirSrc.json?.code === 'SFTP_IS_DIR',
+      dirSrc.text.slice(0, 120));
+  }
+  {
+    const auditPath = path.join(DATA_DIR, 'users', 'poc', 'audit.log');
+    const log = fs.existsSync(auditPath) ? fs.readFileSync(auditPath, 'utf8') : '';
+    check('下载到 NAS 写入审计（from/to/bytes）', /sftp_save_nas/.test(log), `${log.split('\n').filter(Boolean).length} 行`);
   }
 
   /* ── 目标机没开 SFTP 子系统 ── */
