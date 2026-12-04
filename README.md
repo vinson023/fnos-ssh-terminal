@@ -2,6 +2,11 @@
 
 > 跑在飞牛 fnOS 上的 SSH 客户端：**连接由 NAS 发起，浏览器只作显示与输入**。
 
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+![Node](https://img.shields.io/badge/Node-22-339933)
+![fnOS](https://img.shields.io/badge/fnOS-x86%20%7C%20ARM-lightgrey)
+![Deps](https://img.shields.io/badge/deps-5%20%C2%B7%20no%20native-brightgreen)
+
 ![宽屏界面](shots/30-layout-wide.png)
 
 <p align="center">
@@ -63,15 +68,18 @@ Node 22 服务（express + ws + ssh2）
 
 ### 方式一：装 fpk（推荐）
 
-1. 在 NAS 上构建（需要 Node 22 与 `fnpack`）：
+1. 在开发机上构建（需要 Node 22；`deploy-fpk.sh` 会在 NAS 上用 `fnpack` 打包并安装）：
 
    ```bash
    cd sshapp-src && npm install
    cd .. && bash scripts/build-fpk.sh          # 生成 dist/sshapp-pkg.tar.gz
-   bash scripts/deploy-fpk.sh                  # 上传到 NAS，fnpack build 并安装
+   NAS_HOST=<NAS 地址> NAS_PASSWORD=<root 口令> bash scripts/deploy-fpk.sh
    ```
 
-2. 或者把 `dist/*.fpk` 拿到 fnOS「应用中心 → 手动安装」里装。
+   `deploy-fpk.sh` 的流程是「备份数据 → 卸载 → 安装 → 回填数据 → 启动」：`appcenter-cli`
+   没有 upgrade 命令，覆盖安装是 no-op，只能走这条路。凭据只从环境变量读，脚本里没有任何硬编码。
+
+2. 不想让脚本连 NAS，也可以把 `dist/*.fpk` 拿到 fnOS「应用中心 → 手动安装」里装。
 
 安装后从桌面「SSH 终端」进入，或访问 `http://<NAS>:5666/app/sshapp`。
 
