@@ -716,3 +716,38 @@ Windows 版 python 解析成 `D:/d/SSH/tools/nas.py`。
 | 门面 | `README.md`：为什么在 NAS 上做 SSH、功能表、架构图、安装（fpk / 源码）、环境变量、安全设计、已知限制 |
 | 未入库 | `.gitignore` 已排除 `fnos`/`fnos-admin`（浏览器会话 token）、`reference/`（第三方源码）、`dist/`、`node_modules/`、`data/` |
 | 体积 | 追踪文件约 2 MB（其中 `shots/` 2.1 MB 是验收截图，README 直接引用） |
+
+## 十六、GitHub Release 与安装包附件（v0.1.27）
+
+### 16.1 fpk 是在 NAS 上产出的，不在本地
+
+`fnpack build` 只有 fnOS 环境里才有，所以本地 `dist/` 里只有 `sshapp-pkg.tar.gz`（待打包的目录树），
+真正的 `.fpk` 落在 NAS 的 `/tmp/fpkbuild/sshapp/sshapp.fpk`。发版时要先取回来：
+
+```bash
+NAS_HOST=<NAS 地址> NAS_PASSWORD=<口令> python tools/nas.py get \
+  /tmp/fpkbuild/sshapp/sshapp.fpk "$(cygpath -w dist/fnos-ssh-terminal-0.1.27.fpk)"
+```
+
+`cygpath -w` 不能省：`MSYS_NO_PATHCONV=1` 下 `/d/SSH/...` 交给 Windows 版 Python 会变成 `D:/d/SSH/...`。
+
+### 16.2 发版命令
+
+```bash
+gh release create v0.1.27 dist/fnos-ssh-terminal-0.1.27.fpk \
+  --title "v0.1.27 — 首个开源版本" --notes-file dist/release-notes-0.1.27.md
+```
+
+注意点：
+
+| 坑 | 说明 |
+|---|---|
+| 版本号三处必须一致 | `sshapp/manifest`、`sshapp-src/package.json`、tag 名；`/api/health` 读的是 package.json |
+| 资产名带版本 | `fnos-ssh-terminal-0.1.27.fpk` 而不是 `sshapp.fpk`，下载列表里一眼能看出是哪版 |
+| 上传后要回验 | `gh release download` 下来比 md5，确认不是半截文件（本次 `9cb0de52…`，2 148 117 字节） |
+| tag 指向 | 默认指向当前 HEAD，发版前确认 `git status` 干净、manifest 已提交 |
+
+### 16.3 包未签名
+
+`fnpack build --nosign`，安装时 fnOS 会提示「来源未知」。这是刻意的：签名需要 fnOS 开发者证书，
+当前只是自用分发。README 与 Release 说明里都写明了，避免用户以为包有问题。
