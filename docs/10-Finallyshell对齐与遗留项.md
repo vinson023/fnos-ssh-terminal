@@ -643,3 +643,76 @@ NDJSON 而不是轮询：一次复制可能有几万个进度点，额外开一�
 | `npm test` | 824 全通过（无后端改动） |
 | `npm run verify:ui` | 328 全通过（文件 37 / 移动 38 / 布局 28） |
 | 目视 | `30-layout-wide` / `31-layout-narrow` / `25-mobile-portrait` / `26-mobile-sheet` / `21-tunnels` / `22-audit-full` / `20-transfers-mixed` / `16-editor` 八张逐张过，无截断换行 |
+
+## 十五、开发者改名与 GitHub 开源（0.1.27，2026-12-04）
+
+### 15.1 应用中心的「开发者 / 发布者」
+
+fnOS 应用详情页里的这两栏直接读 `manifest`：
+
+| 字段 | 改前 | 现在 |
+|---|---|---|
+| `maintainer` | `SSH App Project` | `vinson023` |
+| `maintainer_url` | `https://example.invalid` | `https://github.com/vinson023/fnos-ssh-terminal` |
+| `distributor` | `SSH App Project` | `vinson023` |
+
+改完必须重新打包安装才生效——`appcenter-cli` 把 manifest 存进自己的库，不像 `@appcenter/sshapp/`
+那样能在文件系统里直接看到，所以只能靠「重装 + 应用中心详情页」确认。
+
+### 15.2 开源前必须先做的事：清历史里的口令
+
+仓库能直接推上去，但**历史里的明文口令推上去就永远收不回来了**。开工前先扫：
+
+```bash
+git grep -n -E "vinson520|192\.168\.5\.141"     # 工作区
+git log --oneline -S"vinson520" --all            # 历史（-S 按内容增删找 commit）
+```
+
+实测命中：`docs/01` 的「admin / 口令」、`docs/09` 的操作步骤、以及 10 个 `gen-batch-*.mjs`
+的内网测试地址。处理分两步：
+
+1. **工作区脱敏**：口令 → `REDACTED`，内网地址 → `192.168.1.100`（占位）；
+2. **重写历史**：`git filter-repo --replace-text`（`pip install git-filter-repo`，
+   Git for Windows 自带的 `filter-branch` 在含中文路径的树上不可靠）：
+
+   ```bash
+   printf 'vinson520==>REDACTED\n192.168.5.141==>192.168.1.100\n' > /tmp/redact.txt
+   python -m git_filter_repo --force --replace-text /tmp/redact.txt --prune-empty never
+   ```
+
+校验要遍历全部 commit，不能只看 HEAD：
+
+```bash
+for c in $(git rev-list --all); do git grep -l "vinson520" $c 2>/dev/null; done   # 应无输出
+```
+
+`tools/nas.py` 的 `NAS_HOST` 默认值也因此变成占位 `192.168.1.100`，真实部署时用环境变量传：
+
+```bash
+NAS_HOST=<NAS 地址> NAS_PASSWORD=<口令> bash scripts/deploy-fpk.sh
+```
+
+> 教训：口令不该出现在任何会被提交的文件里。`tools/nas.py` 早就改成读环境变量了，
+> 但**文档里的示例**把它写回去了——脱敏扫的是整个仓库，不是只看代码。
+
+### 15.3 顺手修掉的部署脚本硬编码
+
+`build-fpk.sh` / `deploy-fpk.sh` 原本写死 `ROOT=D:/SSH`，换个目录就废。改成按脚本位置推导：
+
+```bash
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+NAS_PY="$(cygpath -w "$ROOT/tools/nas.py")"   # MSYS_NO_PATHCONV=1 时 Windows python 要真实盘符
+```
+
+第二条是踩出来的：脚本 `export MSYS_NO_PATHCONV=1` 之后，`/d/SSH/tools/nas.py` 会被
+Windows 版 python 解析成 `D:/d/SSH/tools/nas.py`。
+
+### 15.4 开源产物
+
+| 项 | 内容 |
+|---|---|
+| 仓库 | https://github.com/vinson023/fnos-ssh-terminal（public） |
+| 许可证 | MIT（`LICENSE`） |
+| 门面 | `README.md`：为什么在 NAS 上做 SSH、功能表、架构图、安装（fpk / 源码）、环境变量、安全设计、已知限制 |
+| 未入库 | `.gitignore` 已排除 `fnos`/`fnos-admin`（浏览器会话 token）、`reference/`（第三方源码）、`dist/`、`node_modules/`、`data/` |
+| 体积 | 追踪文件约 2 MB（其中 `shots/` 2.1 MB 是验收截图，README 直接引用） |
