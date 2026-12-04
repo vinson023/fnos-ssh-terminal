@@ -9,9 +9,11 @@
 #   而 uninstall 会连同 /vol1/@appdata/sshapp 一起删除，所以必须先备份到持久目录。
 set -euo pipefail
 
-ROOT=D:/SSH
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 TAR="$ROOT/dist/sshapp-pkg.tar.gz"
-NAS="python $ROOT/tools/nas.py"
+# MSYS_NO_PATHCONV=1 会关掉自动路径转换，Windows 版 python 需要真实盘符路径
+NAS_PY="$(cygpath -w "$ROOT/tools/nas.py" 2>/dev/null || echo "$ROOT/tools/nas.py")"
+NAS="python $NAS_PY"
 
 # 备份放在 @appdata 下但与 sshapp 平级：卸载只删 sshapp/，不会动它
 BAK=/vol1/@appdata/sshapp-backup
@@ -21,7 +23,9 @@ export MSYS_NO_PATHCONV=1
 [ -f "$TAR" ] || { echo "ERROR: 先运行 scripts/build-fpk.sh" >&2; exit 1; }
 
 echo "==> 上传包目录"
-$NAS put "D:/SSH/dist/sshapp-pkg.tar.gz" /tmp/sshapp-pkg.tar.gz
+# nas.py 用 Windows 版 Python 打开本地文件，Git Bash 的 /d/... 路径它不认
+TAR_WIN="$(cygpath -w "$TAR" 2>/dev/null || echo "$TAR")"
+$NAS put "$TAR_WIN" /tmp/sshapp-pkg.tar.gz
 
 echo "==> 解包"
 $NAS run 'rm -rf /tmp/fpkbuild && mkdir -p /tmp/fpkbuild/sshapp && tar -xzf /tmp/sshapp-pkg.tar.gz -C /tmp/fpkbuild/sshapp && ls /tmp/fpkbuild/sshapp'

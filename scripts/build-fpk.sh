@@ -3,7 +3,7 @@
 # 产物：dist/sshapp-pkg.tar.gz（在 NAS 上用 fnpack build 生成 .fpk）
 set -euo pipefail
 
-ROOT=D:/SSH
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 SRC="$ROOT/sshapp-src"
 PKG="$ROOT/sshapp"
 OUT="$ROOT/dist"
