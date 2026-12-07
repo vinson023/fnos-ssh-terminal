@@ -1,6 +1,6 @@
 {
   "name": "sshapp",
-  "version": "0.1.27",
+  "version": "0.1.28",
   "private": false,
   "description": "飞牛 fnOS 上的 SSH 终端：由 NAS 发起连接，浏览器只作界面",
   "type": "module",

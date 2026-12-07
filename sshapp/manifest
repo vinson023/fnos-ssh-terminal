@@ -1,5 +1,5 @@
 appname=sshapp
-version=0.1.27
+version=0.1.28
 display_name=飞牛 SSH 终端
 desc=飞牛 fnOS 上的 SSH 原生应用。所有 SSH 连接由 NAS 发起，浏览器只作操作界面。
 source=thirdparty
@@ -19,4 +19,4 @@ install_dep_apps=nodejs_v22
 desktop_uidir=ui
 desktop_applaunchname=sshapp.main
 
-changelog=开发者与发布者改为 vinson023，项目在 GitHub 开源（MIT）；此版无功能改动。此前版本：整体字号放大到 13px（移动端 14px）、工具栏图标 16px、终端 14px；图标改为真透明背景，桌面入口换成「>_」标识。
+changelog=同一个安装包同时支持 x86_64 与 arm64：去掉 ssh2 里 Windows 专用的 pagent.exe，构建时改为校验包内无任何架构相关二进制（ELF/PE/Mach-O/.node）；功能无变化。

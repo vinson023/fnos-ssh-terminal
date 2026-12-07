@@ -21,14 +21,12 @@ cp -r "$SRC/frontend"   "$PKG/app/server/"
 cp    "$SRC/package.json" "$PKG/app/server/"
 cp -r "$SRC/node_modules" "$PKG/app/server/"
 
-echo "==> 校验：不得含原生模块（platform=all 红线）"
-NATIVE=$(find "$PKG/app/server/node_modules" -name "*.node" 2>/dev/null || true)
-if [ -n "$NATIVE" ]; then
-  echo "ERROR: 发现原生模块，违反 platform=all：" >&2
-  echo "$NATIVE" >&2
-  exit 1
-fi
-echo "    OK：零 .node 文件"
+echo "==> 清理：ssh2 自带的 Windows Pageant 代理（Linux 上永不加载，见 ssh2/lib/agent.js）
+       留着它包就不是纯跨架构的了：唯一一个 PE 文件"
+rm -f "$PKG/app/server/node_modules/ssh2/util/pagent.exe"
+
+echo "==> 校验：不得含任何架构相关二进制（platform=all 红线）"
+node "$ROOT/scripts/check-arch.mjs" "$PKG/app/server"
 
 echo "==> 校验：必需文件"
 for f in manifest ICON.PNG ICON_256.PNG config/privilege config/resource app/ui/config cmd/main app/server/backend/server.js; do
