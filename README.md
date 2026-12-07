@@ -104,6 +104,21 @@ DATA_DIR=./data PORT=18080 ALLOW_ANON=1 node backend/server.js
 
 `ALLOW_ANON=1` 只在本地调试时用：正式环境身份由网关注入 `X-Trim-Userid`，没有网关注入就拒绝请求（fail-closed）。
 
+### 支持架构
+
+**只有一个安装包，x86_64 与 arm64 通用**——不需要按机型挑文件。
+
+| 架构 | 支持 | 说明 |
+|---|---|---|
+| x86_64 | ✅ | 主流迷你主机 / 软路由 / 成品 NAS |
+| arm64 | ✅ | ARM 开发板、部分成品 NAS |
+| armhf（32 位） | ⚠️ | 理论可用，未实机验证；需 fnOS 能提供 `nodejs_v22` |
+
+依据是包里没有任何与 CPU 绑定的东西：5 个依赖全是纯 JS，无 `.node` 原生模块，也不自带 node
+（运行时用 fnOS 的 `nodejs_v22` 依赖应用）。`manifest` 的 `platform=all` 对应的就是这个事实。
+构建时 `scripts/check-arch.mjs` 会扫全包 magic，出现 ELF / PE / Mach-O / `.node` 就直接失败，
+避免「x86 上能跑、ARM 上装了打不开」这种只在用户机器上暴露的问题。
+
 ### 环境变量
 
 | 变量 | 默认 | 说明 |
@@ -131,6 +146,12 @@ npm run verify:ui   # 用无头 Chrome 跑界面并断言 + 截图到 ../shots/
 ```
 
 `verify:ui` 同时承担视觉回归：它会把关键页面截图落到 `shots/`，改完样式直接看差异。
+
+打包前的跨架构守卫可以单独跑：
+
+```bash
+node scripts/check-arch.mjs sshapp/app/server    # 0 个架构相关二进制才算过
+```
 
 ## 已知限制
 

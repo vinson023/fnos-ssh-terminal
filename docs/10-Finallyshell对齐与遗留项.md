@@ -751,3 +751,48 @@ gh release create v0.1.27 dist/fnos-ssh-terminal-0.1.27.fpk \
 
 `fnpack build --nosign`，安装时 fnOS 会提示「来源未知」。这是刻意的：签名需要 fnOS 开发者证书，
 当前只是自用分发。README 与 Release 说明里都写明了，避免用户以为包有问题。
+
+## 十七、一个安装包同时支持 x86_64 与 arm64（0.1.28）
+
+### 17.1 先确认「到底需不需要单独的 ARM 包」
+
+`manifest` 是 `platform=all`，但这只是声明；真正的判据是**包里有没有与 CPU 绑定的文件**。
+逐个读 magic 的结果：1112 个文件里只有 1 个非文本——`ssh2/util/pagent.exe`（PE）。
+
+它不是源码编出来的，是 `ssh2` 自带的 Windows Pageant 密钥代理。`ssh2/lib/agent.js:391` 的条件是：
+
+```js
+if (process.platform === 'win32' && !WINDOWS_PIPE_REGEX.test(path)) {
+  return (path === 'pageant' ? new PageantAgent() : new CygwinAgent(path));
+}
+```
+
+Linux 上永远走不到，而且 `EXEPATH` 只是 `path.resolve()`，不在加载时 stat，删掉文件不会报错。
+删了之后包内 ELF / PE / Mach-O / `.node` 全为 0 —— **ARM 不需要单独打包**。
+
+> 结论写在 README「支持架构」：一个包，x86_64 与 arm64 通用；armhf 未实机验证。
+
+### 17.2 把「跨架构」变成构建期约束
+
+原来的检查只找 `*.node`，漏得太多（ELF 可执行、PE、Mach-O 都看不见）。换成 `scripts/check-arch.mjs`：
+
+| 判据 | 覆盖 |
+|---|---|
+| 后缀 `.node` `.so` `.dylib` `.dll` `.exe` `.a` `.o` | 明显的一眼命中 |
+| magic `7f454c46` | ELF（x86/ARM 的 Linux 可执行） |
+| magic `4d5a` | PE（Windows） |
+| magic `fe ed fa ce/cf`、`ca fe ba be`、`ce fa ed fe`、`cf fa ed fe` | Mach-O（macOS 大小端） |
+| 软链跳过 | `node_modules/.bin` 全是软链，跟着走会重复计数 |
+
+自测过「守卫真的会拦」：往包里塞一个 `\x7fELF` 开头的假文件，退出码 1 并指出路径；
+删掉后回到 0、扫描 1107 个文件。**只打印 OK、不真正退出非 0 的检查等于没有检查**，
+这类脚本一定要故意塞坏数据验一次。
+
+### 17.3 发布
+
+| 项 | 值 |
+|---|---|
+| 版本 | 0.1.28（manifest / package.json / tag 三处一致） |
+| 附件 | `fnos-ssh-terminal-0.1.28.fpk`，2 120 851 B，md5 `2769b031…` |
+| 回验 | `gh release download` 取回比 md5，一致；`/releases/latest` 已指向 v0.1.28 |
+| 注意 | 发布用的包是**从 NAS 取回的**（`fnpack` 只在 fnOS 里有），取回后又在本地跑了一遍 `check-arch` 终检 |
