@@ -269,7 +269,6 @@ function handle(t, d) {
         setStatus('fail', `会话已结束（code ${d.code ?? 0}）`);
         $('btn-reconnect').hidden = false;
         $('btn-close').hidden = true;
-        window.SessionCache?.sync(null);
         window.FilesPanel?.onSessionGone();
         window.TunnelsPanel?.onSessionGone();
         window.CmdInput?.onSessionGone();
@@ -434,7 +433,6 @@ function onSessionReady(d, replay) {
   setStatus('ok', replay ? '已续接' : '已连接');
   $('btn-reconnect').hidden = true;
   $('btn-close').hidden = false;
-  window.SessionCache?.sync(state.sessionId);
   loadSessions().catch(() => {});
   if (state.current) {
     $('m-ip').textContent = state.current.host;
@@ -681,7 +679,6 @@ async function endSession(id) {
     state.sessionId = null;
     $('btn-close').hidden = true;
     $('btn-reconnect').hidden = false;
-    window.SessionCache?.sync(null);
     setStatus('', '会话已结束');
     resetMonitor();
   }

@@ -490,12 +490,16 @@ app.post(['/api/sessions/:id/detach', '/app/sshapp/api/sessions/:id/detach'], (r
  * 补全目录是列一次目录、环境变量是读一次 shell。清了只会让下一次补全慢几十毫秒，
  * 不碰 SSH 连接、不碰已打开的 SFTP 句柄、不动终端里已经打出来的内容。
  *
- * 为什么需要它：用户 `rm -rf` 了某个目录、或者改了 .bashrc 之后，Tab 补全
- * 还会照着缓存给出已经不存在的路径／已经失效的 $PATH，最长要等 5 分钟自己过期。
- * 在此之前唯一的解法是断开重连——那会把正在跑的命令一起杀掉。
+ * 什么时候会用到它：同一个会话里刚 `apt install` 了新命令、或 `source ~/.bashrc`
+ * 加了 alias / PATH，希望补全**立刻**认识——不点的话要等 5～10 分钟自然过期。
+ * 改文件不算：显式 Tab 永远实时列目录，只有灰字预览会晚 60 秒。
  *
- * 带 sessionId 只清那一个会话（前端按钮走这条），不带则清当前用户名下全部
- * （排障/脚本用）。会话可能刚好断开，所以「找不到」不算错，返回 sessions:0。
+ * 带 sessionId 只清那一个会话，不带则清当前用户名下全部。
+ * 会话可能刚好断开，所以「找不到」不算错，返回 sessions:0。
+ *
+ * 界面上**没有**对应按钮：这四条缓存都是 60 秒～10 分钟量级的自愈缓存，且
+ * 显式 Tab 永远实时列目录（只有灰字预览读 completeDirs），手点一下省不了多少。
+ * 留着接口是给排障与 test-cache-api.mjs 用的。
  */
 app.post(['/api/cache/clear', '/app/sshapp/api/cache/clear'], (req, res) => {
   const ctx = ctxFor(req.uid);

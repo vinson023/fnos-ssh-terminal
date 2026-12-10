@@ -19,4 +19,4 @@ install_dep_apps=nodejs_v22
 desktop_uidir=ui
 desktop_applaunchname=sshapp.main
 
-changelog=新增「清屏」：一键擦掉屏幕上那一堆输出（连滚动区一起），再让 shell 重画提示符，不用手敲 clear、也不影响正在跑的命令。原「清缓存」改名「刷新缓存」，只负责重扫补全用的目录与命令表——两者不是一回事。
+changelog=新增「清屏」：一键擦掉屏幕上那一堆输出（连滚动区一起），再让 shell 重画提示符，不用手敲 clear、也不影响正在跑的命令。原「清缓存」按钮撤掉——它清的四份缓存 60 秒～10 分钟内会自己过期，按 Tab 本身也永远是实时列目录，留个按钮只会跟「清屏」混。（接口 /api/cache/clear 保留，界面上不再出现。）

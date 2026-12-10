@@ -493,11 +493,7 @@ button.ghost .ico { width: 14px; height: 14px; }
 
 /* 移动端专用控件：默认不出现在桌面。is-mobile 由 mobile.js 按短边/视口判定。 */
 .mobile-only, .vk-bar, .mobile-scrim { display: none; }
-.term-bar .mobile-only { display: none; }
-/* 桌面专用：「刷新缓存」是低频诊断动作，手机上工具条挤不下，收起来让位给「清屏」。
-   必须带上 .ghost 才压得住下面 `body.is-mobile .term-bar .ghost` 那条（同为 3 个类时它更靠后）。 */
-body.is-mobile .term-bar .ghost.desktop-only { display: none; }
-.mobile-scrim {
+.term-bar .mobile-only { display: none; }.mobile-scrim {
   position: fixed; inset: 0; z-index: 35;
   background: rgba(15, 23, 42, .38);
   -webkit-tap-highlight-color: transparent;
@@ -1936,22 +1932,3 @@ body.is-mobile .up-foot button { flex: 1; min-height: 38px; }
 body.is-mobile .up-list,
 body.is-mobile .up-nas-list { max-height: 40vh; }
 
-/* ── 清除会话缓存：清完只回一句话 ─────────────
- * 这个动作是无损的（下次补全重新算一遍就有），所以不弹确认框，
- * 也不该让用户盯着一个进度条。一行提示、两秒半后自己走。 */
-.cache-toast {
-  position: fixed; left: 50%; bottom: max(24px, calc(env(safe-area-inset-bottom) + 16px));
-  transform: translateX(-50%); z-index: 90; pointer-events: none;
-  background: rgba(29, 29, 31, .92); color: #fff;
-  padding: 8px 15px; border-radius: 8px; font-size: 13px;
-  max-width: min(420px, calc(100vw - 32px));
-  box-shadow: 0 6px 20px rgba(0, 0, 0, .18);
-  animation: cache-toast-in .18s ease-out;
-}
-.cache-toast.is-out { opacity: 0; transition: opacity .6s ease-in; }
-@keyframes cache-toast-in {
-  from { opacity: 0; transform: translate(-50%, 6px); }
-  to   { opacity: 1; transform: translate(-50%, 0); }
-}
-
-body.is-mobile .cache-toast { bottom: max(18px, calc(env(safe-area-inset-bottom) + 12px)); font-size: 13.5px; }

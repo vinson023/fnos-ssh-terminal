@@ -461,49 +461,23 @@ async function main() {
     fs.writeFileSync(path.join(ROOT, 'shots', '34-clear-screen.png'), Buffer.from(shot.data, 'base64'));
   }
 
-  /* ── 刷新会话缓存：动的是 NAS 上那个会话的目录/环境变量，不是本地设置 ── */
+  /* ── 「刷新缓存」按钮已撤（0.1.30）──
+   * 四条缓存 60 秒～10 分钟内自愈，且按 Tab 本身永远是实时列目录（只有灰字预览读缓存），
+   * 按钮的边际价值抵不上它和「清屏」撞出来的混淆。接口保留，界面不再出现。 */
   {
-    const btn = await cdp.eval(`(() => {
-      const b = document.getElementById('btn-clear-cache');
-      return { hidden: b.hidden, text: b.textContent.trim(), title: b.title };
-    })()`);
-    check('会话连上后工具条出现「刷新缓存」', btn.hidden === false && btn.text === '刷新缓存', JSON.stringify(btn));
-    check('按钮标题写明只动会话端、不动本地',
-      /会话/.test(btn.title) && /本地/.test(btn.title), btn.title);
+    const gone = await cdp.eval(`(() => ({
+      btn: !!document.getElementById('btn-clear-cache'),
+      labels: [...document.querySelectorAll('.term-bar button')].map((b) => b.textContent.trim()),
+      mod: typeof window.SessionCache,
+    }))()`);
+    check('工具条上不再有「刷新缓存」',
+      gone.btn === false && !gone.labels.some((t) => /缓存/.test(t)), gone.labels.join(' | '));
+    check('前端也不再加载 cache.js（没留下悬空的按钮逻辑）', gone.mod === 'undefined', gone.mod);
 
-    // 先让补全目录缓存真的有东西：刷一个空缓存证明不了任何事
-    const sid = await cdp.eval(`SessionCache.current()`);
-    check('按钮模块知道当前会话（刷的是这一个，不是全部）', !!sid, sid || '');
-    const warmed = await cdp.eval(`fetch('/api/shell/complete?sessionId=' + encodeURIComponent(${JSON.stringify(sid)}) + '&line=' + encodeURIComponent('cat re')).then((r) => r.json())`);
-    check('补全先跑一次，把目录缓存焐热',
-      Array.isArray(warmed?.items) && warmed.items.some((i) => i.text === 'readme.md'),
-      JSON.stringify((warmed?.items || []).map((i) => i.text)));
-
-    // 放一个探针，确认刷新缓存不会顺手把本地设置一起清了
-    await cdp.eval(`localStorage.setItem('sshapp.cache.probe', '1')`);
-
-    await cdp.eval(`document.getElementById('btn-clear-cache').click()`);
-    await cdp.until(`document.querySelector('.cache-toast')`, 4000);
-    const toast = await cdp.eval(`document.querySelector('.cache-toast').textContent`);
-    check('刷完给一句结果，不是静默成功',
-      /已刷新|本来就没缓存|已经断开/.test(toast), toast);
-    // 只清到家目录时不该硬凑明细（「家目录」对用户没意义），所以这里验的是
-    // 文案拼接没出错，而不是必须出现某一项
-    check('结果里点出真刷掉了什么（不是笼统一句「成功」）',
-      /已刷新会话缓存：/.test(toast) && /目录|命令表|环境变量/.test(toast), toast);
-    check('文案干净：没有裸露的 undefined / NaN / null',
-      !/undefined|NaN|null/.test(toast), toast);
-
-    shot = await cdp.send('Page.captureScreenshot', { format: 'png' });
-    fs.writeFileSync(path.join(ROOT, 'shots', '37-refresh-cache.png'), Buffer.from(shot.data, 'base64'));
-
-    const hit = await cdp.eval(`performance.getEntriesByType('resource')
-      .some((e) => e.name.indexOf('/api/cache/clear') >= 0)`);
-    check('确实调到了缓存刷新接口', hit === true);
-
-    const kept = await cdp.eval(`localStorage.getItem('sshapp.cache.probe')`);
-    check('不动本地设置（localStorage 里原有的项一个不少）', kept === '1', String(kept));
-    await cdp.eval(`localStorage.removeItem('sshapp.cache.probe')`);
+    // 撤的是按钮，不是后端能力：接口仍要能用，test-cache-api.mjs 那 15 项靠它
+    const res = await api('POST', '/api/cache/clear', {});
+    check('POST /api/cache/clear 仍然可用（接口保留）',
+      res?.ok === true && typeof res?.sessions === 'number', JSON.stringify(res).slice(0, 90));
   }
 
   check('控制台无报错', cdp.logs.length === 0, cdp.logs.join(' | '));

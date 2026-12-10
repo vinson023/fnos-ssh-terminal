@@ -6,7 +6,7 @@
 <title>飞牛 SSH 终端</title>
 <link rel="icon" type="image/svg+xml" href="./logo.svg?v=0.1.21" />
 <link rel="stylesheet" href="./vendor/xterm.css" />
-<link rel="stylesheet" href="./app.css?v=0.2.19" />
+<link rel="stylesheet" href="./app.css?v=0.2.20" />
 </head>
 <body>
 <div class="app" id="app">
@@ -92,7 +92,6 @@
       <button class="ghost sm mobile-only" id="m-panel" title="文件 / 传输 / 隧道 / 审计 / 命令">面板</button>
       <button class="ghost sm" id="btn-cmd" title="命令输入栏（Ctrl+`），适合粘贴长命令"><i class="ico i-terminal" aria-hidden="true"></i>命令</button>
       <button class="ghost sm" id="btn-clear-screen" title="清掉屏幕上的输出（连滚动区一起），再让 shell 重画提示符；不动正在跑的命令">清屏</button>
-      <button class="ghost sm desktop-only" id="btn-clear-cache" hidden title="重扫这个会话在 NAS 端的家目录、目录列表、环境变量与命令表（Tab 补全跳到已删掉的目录时用，不动本地设置）">刷新缓存</button>
       <button class="ghost" id="btn-reconnect" hidden>重新连接</button>
       <button class="ghost" id="btn-close" hidden>关闭会话</button>
     </div>
@@ -820,7 +819,7 @@
 
 <script src="./vendor/xterm.js"></script>
 <script src="./vendor/addon-fit.js"></script>
-<script src="./app.js?v=0.2.17"></script>
+<script src="./app.js?v=0.2.18"></script>
 <script src="./layout.js?v=0.1.0"></script>
 <script src="./highlight.js?v=0.2.2"></script>
 <script src="./transfer-core.js?v=0.2.3"></script>
@@ -829,7 +828,6 @@
 <script src="./files.js?v=0.2.6"></script>
 <script src="./upload.js?v=0.1.1"></script>
 <script src="./download.js?v=0.1.0"></script>
-<script src="./cache.js?v=0.1.2"></script>
 <script src="./tunnels.js?v=0.2.4"></script>
 <script src="./audit.js?v=0.2.4"></script>
 <script src="./cmdinput.js?v=0.2.12"></script>
