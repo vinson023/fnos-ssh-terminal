@@ -4,7 +4,7 @@
 >
 > 目标设备：飞牛 fnOS NAS（当前测试机 `192.168.1.100`）
 >
-> 当前部署版本：`0.1.29`
+> 当前部署版本：`0.1.30`
 >
 > 本文对应 `scripts/build-fpk.sh`、`scripts/deploy-fpk.sh` 和 `tools/nas.py` 的实际行为，可用于首次安装和后续更新。
 

@@ -494,6 +494,9 @@ button.ghost .ico { width: 14px; height: 14px; }
 /* 移动端专用控件：默认不出现在桌面。is-mobile 由 mobile.js 按短边/视口判定。 */
 .mobile-only, .vk-bar, .mobile-scrim { display: none; }
 .term-bar .mobile-only { display: none; }
+/* 桌面专用：「刷新缓存」是低频诊断动作，手机上工具条挤不下，收起来让位给「清屏」。
+   必须带上 .ghost 才压得住下面 `body.is-mobile .term-bar .ghost` 那条（同为 3 个类时它更靠后）。 */
+body.is-mobile .term-bar .ghost.desktop-only { display: none; }
 .mobile-scrim {
   position: fixed; inset: 0; z-index: 35;
   background: rgba(15, 23, 42, .38);

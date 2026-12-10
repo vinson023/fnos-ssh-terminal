@@ -150,12 +150,17 @@ export function startFakeSsh(fsdb, { port = 18331, failTimes = {} } = {}) {
         sess.on('shell', (acceptShell) => {
           const stream = acceptShell();
           stream.write('FAKE-SHELL-READY\r\n');
+          // readline 的 Ctrl+L（0x0c）：清屏 + 把提示符重画到左上角。真机 bash 就是
+          // 这么响应的。假 shell 若不回这一下，"点清屏后提示符还在"就只能靠猜——
+          // 而那正是这个按钮存在的理由（只清本地缓冲区的话，提示符会一起消失）。
+          const PROMPT = 'root@fake:~# ';
           // 真 PTY 的 echoctl 会把控制字节显示成 ^X，不会把裸 ESC/DEL 回灌给终端。
           // 原样回显一整串控制键会在 xterm 解析器里留下未闭合状态，测试里表现为
           // "Parsing error"——那是假 SSH 的失真，不是产品缺陷。这里对齐真机行为。
           stream.on('data', (d) => {
             const out = [];
             for (const b of d) {
+              if (b === 12) { out.push(...Buffer.from(`\x1b[H\x1b[2J${PROMPT}`)); continue; }
               if (b === 127) out.push(94, 63);          // DEL -> ^?
               else if (b < 32 && b !== 10 && b !== 13 && b !== 9) out.push(94, b + 64);
               else out.push(b);                          // 可打印 ASCII、UTF-8 高位字节、换行/回车/Tab

@@ -414,45 +414,92 @@ async function main() {
   shot = await cdp.send('Page.captureScreenshot', { format: 'png' });
   fs.writeFileSync(path.join(ROOT, 'shots', '33-upload-done.png'), Buffer.from(shot.data, 'base64'));
 
-  /* ── 清除会话端缓存：清的是 NAS 上那个会话的目录/环境变量，不是本地设置 ── */
+  /* ── 清屏：擦掉屏幕上的输出（连滚动区），再把提示符交还给 shell ── */
+  {
+    const btn = await cdp.eval(`(() => {
+      const b = document.getElementById('btn-clear-screen');
+      return { hidden: b.hidden, text: b.textContent.trim(), title: b.title };
+    })()`);
+    check('工具条上有「清屏」', btn.hidden === false && btn.text === '清屏', JSON.stringify(btn));
+    check('标题写明连滚动区一起清、且不动命令',
+      /滚动区|输出/.test(btn.title) && /命令/.test(btn.title), btn.title);
+
+    // 造一屏真输出：不用等远端命令，直接喂一段和用户截图里一样长的 sudo usage
+    await cdp.eval(`window.SshBridge.feed(
+      'usage: sudo -h | -K | -k | -V\\r\\n' +
+      'usage: sudo -v [-ABknS] [-g group] [-h host] [-p prompt] [-u user]\\r\\n' +
+      'usage: sudo -l [-ABknS] [-g group] [-h host] [-p prompt] [-U user] [command]\\r\\n')`);
+    await sleep(120);
+    const before = await cdp.eval(`window.SshBridge.termText()`);
+    check('清屏前屏幕上确实有输出', /usage: sudo/.test(before), `${before.trim().split('\n').length} 行`);
+
+    await cdp.eval(`document.getElementById('btn-clear-screen').click()`);
+    // 等 Ctrl+L 走完 WS → 假 shell → 回显这一圈
+    await sleep(400);
+    const after = await cdp.eval(`window.SshBridge.termText()`);
+    check('旧输出没了（可视区）', !/usage: sudo/.test(after), after.trim().slice(0, 60));
+    // term.clear() 连滚动区一起清；只清可视区的话这里还能翻出旧行
+    const buf = await cdp.eval(`(() => {
+      const b = window.SshBridge;
+      return { text: b.termText(), size: b.size() };
+    })()`);
+    const lines = buf.text.split('\n').filter((l) => l.trim());
+    check('滚动区也清了（鼠标往上滚翻不出旧输出）', lines.length <= 1, `${lines.length} 行非空`);
+    check('提示符被 shell 重画回来（不是一块空白屏）', /root@fake:~#/.test(buf.text), buf.text.trim().slice(0, 40));
+
+    // 再点一次：本来就没内容时也不该报错
+    await cdp.eval(`document.getElementById('btn-clear-screen').click()`);
+    await sleep(200);
+    const again = await cdp.eval(`window.SshBridge.termText()`);
+    check('空屏再清一次不炸（幂等）', !/usage: sudo/.test(again), again.trim().slice(0, 40));
+
+    // 清屏不该碰会话：会话还挂着
+    const still = await cdp.eval(`window.SshBridge.current()`);
+    check('清屏不动会话（没断线、没重连）', typeof still === 'string' && still.length > 0, String(still));
+
+    shot = await cdp.send('Page.captureScreenshot', { format: 'png' });
+    fs.writeFileSync(path.join(ROOT, 'shots', '34-clear-screen.png'), Buffer.from(shot.data, 'base64'));
+  }
+
+  /* ── 刷新会话缓存：动的是 NAS 上那个会话的目录/环境变量，不是本地设置 ── */
   {
     const btn = await cdp.eval(`(() => {
       const b = document.getElementById('btn-clear-cache');
       return { hidden: b.hidden, text: b.textContent.trim(), title: b.title };
     })()`);
-    check('会话连上后工具条出现「清缓存」', btn.hidden === false && btn.text === '清缓存', JSON.stringify(btn));
-    check('按钮标题写明只清会话端、不动本地',
+    check('会话连上后工具条出现「刷新缓存」', btn.hidden === false && btn.text === '刷新缓存', JSON.stringify(btn));
+    check('按钮标题写明只动会话端、不动本地',
       /会话/.test(btn.title) && /本地/.test(btn.title), btn.title);
 
-    // 先让补全目录缓存真的有东西：清一个空缓存证明不了任何事
+    // 先让补全目录缓存真的有东西：刷一个空缓存证明不了任何事
     const sid = await cdp.eval(`SessionCache.current()`);
-    check('按钮模块知道当前会话（清的是这一个，不是全部）', !!sid, sid || '');
+    check('按钮模块知道当前会话（刷的是这一个，不是全部）', !!sid, sid || '');
     const warmed = await cdp.eval(`fetch('/api/shell/complete?sessionId=' + encodeURIComponent(${JSON.stringify(sid)}) + '&line=' + encodeURIComponent('cat re')).then((r) => r.json())`);
     check('补全先跑一次，把目录缓存焐热',
       Array.isArray(warmed?.items) && warmed.items.some((i) => i.text === 'readme.md'),
       JSON.stringify((warmed?.items || []).map((i) => i.text)));
 
-    // 放一个探针，确认清缓存不会顺手把本地设置一起清了
+    // 放一个探针，确认刷新缓存不会顺手把本地设置一起清了
     await cdp.eval(`localStorage.setItem('sshapp.cache.probe', '1')`);
 
     await cdp.eval(`document.getElementById('btn-clear-cache').click()`);
     await cdp.until(`document.querySelector('.cache-toast')`, 4000);
     const toast = await cdp.eval(`document.querySelector('.cache-toast').textContent`);
-    check('清完给一句结果，不是静默成功',
-      /已清除|本来就没有缓存|已经断开/.test(toast), toast);
+    check('刷完给一句结果，不是静默成功',
+      /已刷新|本来就没缓存|已经断开/.test(toast), toast);
     // 只清到家目录时不该硬凑明细（「家目录」对用户没意义），所以这里验的是
     // 文案拼接没出错，而不是必须出现某一项
-    check('结果里点出真清掉了什么（不是笼统一句「成功」）',
-      /已清除会话缓存：/.test(toast) && /目录|命令表|环境变量/.test(toast), toast);
+    check('结果里点出真刷掉了什么（不是笼统一句「成功」）',
+      /已刷新会话缓存：/.test(toast) && /目录|命令表|环境变量/.test(toast), toast);
     check('文案干净：没有裸露的 undefined / NaN / null',
       !/undefined|NaN|null/.test(toast), toast);
 
     shot = await cdp.send('Page.captureScreenshot', { format: 'png' });
-    fs.writeFileSync(path.join(ROOT, 'shots', '34-clear-cache.png'), Buffer.from(shot.data, 'base64'));
+    fs.writeFileSync(path.join(ROOT, 'shots', '37-refresh-cache.png'), Buffer.from(shot.data, 'base64'));
 
     const hit = await cdp.eval(`performance.getEntriesByType('resource')
       .some((e) => e.name.indexOf('/api/cache/clear') >= 0)`);
-    check('确实调到了清缓存接口', hit === true);
+    check('确实调到了缓存刷新接口', hit === true);
 
     const kept = await cdp.eval(`localStorage.getItem('sshapp.cache.probe')`);
     check('不动本地设置（localStorage 里原有的项一个不少）', kept === '1', String(kept));

@@ -137,6 +137,23 @@ function send(t, d = {}) {
  * 它们不直接碰 ws：向终端写字节的路径只留这一条，将来换协议只改这里。
  * 发到别的会话走 REST（服务端只允许当前视图的 ws 写自己那条通道）。
  */
+/* ── 清屏 ─────────────────────────────────── */
+/* 分两步，各自解决一个毛病：
+ *   本地 term.clear()     —— 连滚动区一起清。远端收到 Ctrl+L 打的是 ESC[2J，
+ *                            只清可视区，鼠标往上滚还能翻出那堆旧输出。
+ *   给 shell 一个 Ctrl+L  —— readline 收到后重画提示符。只清本地的话提示符也一起没了，
+ *                            光标停在左上角，用户对着空白屏不知道还能不能打字。
+ * 用 0x0c 而不是本地补一行提示符：Ctrl+L 是 readline 自己的绑定，正在输入但没回车的
+ * 半行会被保留，且提示符里的目录、git 分支、venv 全是 shell 现算的，不用我们去猜。
+ * 没连会话时只做本地那一步——屏幕上本来就没有远端内容，发出去也没人收。 */
+function clearScreen() {
+  term.clear();
+  const sid = state.sessionId;
+  if (!sid) return false;
+  window.SshBridge.input('\x0c', sid);
+  return true;
+}
+
 window.SshBridge = {
   current: () => state.sessionId,
   host: () => state.current,
@@ -180,6 +197,8 @@ window.SshBridge = {
   size: () => ({ cols: term.cols, rows: term.rows }),
   /** 移动端可视口/软键盘变化后由 mobile.js 调用 */
   refit: refitTerminal,
+  /** 清屏：清缓冲区（含滚动区）+ 让 shell 重画提示符。@returns {boolean} 是否连了会话 */
+  clearScreen,
   focus: () => term.focus(),
 };
 
@@ -1126,6 +1145,12 @@ $('btn-refresh').onclick = () => {
 
 $('btn-close').onclick = () => {
   if (state.sessionId) send('close', { sessionId: state.sessionId });
+};
+
+// 清完把焦点还给终端：点按钮会抢走 xterm 的隐藏 textarea，不还回去就打不了字
+$('btn-clear-screen').onclick = () => {
+  clearScreen();
+  term.focus();
 };
 
 $('btn-reconnect').onclick = () => {

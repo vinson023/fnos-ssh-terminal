@@ -1,6 +1,7 @@
-/* 清除会话端缓存：给「远端已经变了、补全还是旧的」一个不必重连的出口。
+/* 刷新会话端缓存：给「远端已经变了、补全还是旧的」一个不必重连的出口。
  *
- * NAS 端每个 SSH 会话上挂了几份只读缓存，共同点是「重算一遍就有」：
+ * 注意别和工具条上的「清屏」混了：清屏只是把屏幕上的输出擦掉（本地渲染层的事），
+ * 这里的「刷新缓存」动的是 NAS 端每个会话挂着的几份只读缓存，共同点是「重算一遍就有」：
  *
  *   homeCache     家目录（realpath('.')）      很少变，但换了 shell 会变
  *   completeDirs  Tab 补全列过的目录           rm -rf 之后仍然列旧内容
@@ -54,14 +55,14 @@ window.SessionCache = (() => {
 
   function describe(d) {
     // 「家目录」这种基础设施不单独列——它几乎每次都在，列出来只是噪音。
-    // 只有真的清掉了目录列表 / 命令表 / 环境变量，才值得告诉用户清了什么。
+    // 只有真的重扫了目录列表 / 命令表 / 环境变量，才值得告诉用户刷了什么。
     const bits = [];
     if (d.dirs) bits.push(`${d.dirs} 个目录`);
     if (d.cmd) bits.push('命令表');
     if (d.env) bits.push('环境变量');
-    if (bits.length) return `已清除会话缓存：${bits.join(' · ')}`;
-    if (d.home) return '已清除会话缓存';
-    return '这个会话本来就没有缓存，不用清';
+    if (bits.length) return `已刷新会话缓存：${bits.join(' · ')}`;
+    if (d.home) return '已刷新会话缓存';
+    return '本来就没缓存，不用刷';
   }
 
   /* ── 清 ──────────────────────────────────── */
@@ -75,7 +76,7 @@ window.SessionCache = (() => {
     const btn = el('btn-clear-cache');
     const label = btn ? btn.textContent : '';
     S.busy = true;
-    if (btn) { btn.disabled = true; btn.textContent = '清除中'; }
+    if (btn) { btn.disabled = true; btn.textContent = '刷新中'; }
 
     try {
       const r = await fetch(`${BASE}api/cache/clear`, {
@@ -89,7 +90,7 @@ window.SessionCache = (() => {
       toast(d.sessions ? describe(d) : '会话已经断开，没有可清的东西');
       return d;
     } catch (e) {
-      toast(`清除失败：${e.message}`);
+      toast(`刷新失败：${e.message}`);
       return null;
     } finally {
       S.busy = false;

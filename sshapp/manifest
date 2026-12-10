@@ -1,5 +1,5 @@
 appname=sshapp
-version=0.1.29
+version=0.1.30
 display_name=飞牛 SSH 终端
 desc=飞牛 fnOS 上的 SSH 原生应用。所有 SSH 连接由 NAS 发起，浏览器只作操作界面。
 source=thirdparty
@@ -19,4 +19,4 @@ install_dep_apps=nodejs_v22
 desktop_uidir=ui
 desktop_applaunchname=sshapp.main
 
-changelog=新增「清除缓存」：一键清掉本机记忆（命令历史、传输记录、下载位置、分栏布局等）与服务端会话缓存，不用再开开发者工具逐项删；主机、凭据、快速命令、审计日志不受影响。
+changelog=新增「清屏」：一键擦掉屏幕上那一堆输出（连滚动区一起），再让 shell 重画提示符，不用手敲 clear、也不影响正在跑的命令。原「清缓存」改名「刷新缓存」，只负责重扫补全用的目录与命令表——两者不是一回事。
