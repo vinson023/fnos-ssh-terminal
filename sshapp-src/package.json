@@ -1,6 +1,6 @@
 {
   "name": "sshapp",
-  "version": "0.1.28",
+  "version": "0.1.29",
   "private": false,
   "description": "飞牛 fnOS 上的 SSH 终端：由 NAS 发起连接，浏览器只作界面",
   "type": "module",
@@ -8,7 +8,7 @@
   "scripts": {
     "start": "node backend/server.js",
     "smoke": "node scripts/smoke.mjs",
-    "test": "npm run test:unit && npm run test:hl && npm run test:xfer && npm run test:sftp && npm run test:tunnels && npm run test:tunnels-api && npm run test:audit && npm run test:audit-api && npm run test:shellkit && npm run test:quickcmd && npm run test:cmd-api && npm run test:ws && npm run test:attach && npm run test:cred && npm run test:id",
+    "test": "npm run test:unit && npm run test:hl && npm run test:xfer && npm run test:sftp && npm run test:tunnels && npm run test:tunnels-api && npm run test:audit && npm run test:audit-api && npm run test:shellkit && npm run test:quickcmd && npm run test:cmd-api && npm run test:cache-api && npm run test:ws && npm run test:attach && npm run test:cred && npm run test:id",
     "test:unit": "node scripts/test-proxy.mjs && node scripts/test-session-reclaim.mjs",
     "test:hl": "node scripts/test-highlight.mjs",
     "test:xfer": "node scripts/test-transfer.mjs",
@@ -31,6 +31,7 @@
     "test:shellkit": "node scripts/test-shellkit.mjs",
     "test:quickcmd": "node scripts/test-quickcmd.mjs",
     "test:cmd-api": "node scripts/test-cmd-api.mjs",
+    "test:cache-api": "node scripts/test-cache-api.mjs",
     "verify:cmd": "node scripts/shot-cmd.mjs",
     "verify:mobile": "node scripts/shot-mobile.mjs",
     "verify:layout": "node scripts/shot-layout.mjs"

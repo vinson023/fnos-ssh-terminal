@@ -483,6 +483,49 @@ app.post(['/api/sessions/:id/detach', '/app/sshapp/api/sessions/:id/detach'], (r
   res.json({ ok: true, persisted: !s.closed });
 });
 
+/**
+ * 清会话内的只读缓存：家目录、补全目录、环境变量、命令表。
+ *
+ * 这几个字段的共同点是「重新算一遍就有的」——家目录是 realpath('.')、
+ * 补全目录是列一次目录、环境变量是读一次 shell。清了只会让下一次补全慢几十毫秒，
+ * 不碰 SSH 连接、不碰已打开的 SFTP 句柄、不动终端里已经打出来的内容。
+ *
+ * 为什么需要它：用户 `rm -rf` 了某个目录、或者改了 .bashrc 之后，Tab 补全
+ * 还会照着缓存给出已经不存在的路径／已经失效的 $PATH，最长要等 5 分钟自己过期。
+ * 在此之前唯一的解法是断开重连——那会把正在跑的命令一起杀掉。
+ *
+ * 带 sessionId 只清那一个会话（前端按钮走这条），不带则清当前用户名下全部
+ * （排障/脚本用）。会话可能刚好断开，所以「找不到」不算错，返回 sessions:0。
+ */
+app.post(['/api/cache/clear', '/app/sshapp/api/cache/clear'], (req, res) => {
+  const ctx = ctxFor(req.uid);
+  const src = req.body && typeof req.body === 'object' ? req.body : req.query || {};
+  const only = String(src.sessionId || '').trim();
+
+  const target = only
+    ? [ctx.sessions.get(only)].filter(Boolean)
+    : [...ctx.sessions.values()];
+
+  const out = { ok: true, sessions: 0, dirs: 0, cmd: 0, env: 0, home: 0 };
+  for (const s of target) {
+    out.sessions += 1;
+    if (s.completeDirs instanceof Map) {
+      out.dirs += s.completeDirs.size;
+      s.completeDirs.clear();
+    }
+    // 命令表只要有扫过就算「清掉了」——前端据此决定提示里要不要写「命令表」。
+    // 注意置空对象而不是 null：completeCommand 直接读 cache.list / cache.at，
+    // 传 null 会在补全路径上抛 TypeError（那边没做空值防护）。
+    if (s.cmdCache && s.cmdCache.list) out.cmd += 1;
+    s.cmdCache = { at: 0, list: null };
+    if (s.envCache && s.envCache.value) out.env += 1;
+    s.envCache = null;
+    if (s.homeCache && s.homeCache.path) out.home += 1;
+    s.homeCache = null;
+  }
+  res.json(out);
+});
+
 /* ───────────────────────── SFTP 文件面板 ─────────────────────────
  *
  * SFTP 依附于一个已打开的 SSH 会话（sessionId），复用它的连接：既不二次

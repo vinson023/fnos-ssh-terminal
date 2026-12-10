@@ -4,7 +4,7 @@
 >
 > 目标设备：飞牛 fnOS NAS（当前测试机 `192.168.1.100`）
 >
-> 当前部署版本：`0.1.28`
+> 当前部署版本：`0.1.29`
 >
 > 本文对应 `scripts/build-fpk.sh`、`scripts/deploy-fpk.sh` 和 `tools/nas.py` 的实际行为，可用于首次安装和后续更新。
 
@@ -195,7 +195,7 @@ python tools/nas.py run "tail -n 100 /vol1/@appdata/sshapp/app.log"
 更新前先修改 `sshapp/manifest` 中的版本号，例如：
 
 ```ini
-version=0.1.28
+version=0.1.29
 ```
 
 然后重新执行完整测试和部署：
@@ -222,7 +222,7 @@ bash scripts/build-fpk.sh && bash scripts/deploy-fpk.sh
 部署脚本使用 NAS 的 `/tmp/fpkbuild/sshapp/` 作为临时构建目录，下一次部署会覆盖它。需要回滚时，应提前保存旧 FPK：
 
 ```bash
-python tools/nas.py get /tmp/fpkbuild/sshapp/sshapp.fpk /d/SSH/dist/sshapp-0.1.28.fpk
+python tools/nas.py get /tmp/fpkbuild/sshapp/sshapp.fpk /d/SSH/dist/sshapp-0.1.29.fpk
 ```
 
 建议按版本号保留 FPK 和发布记录。
