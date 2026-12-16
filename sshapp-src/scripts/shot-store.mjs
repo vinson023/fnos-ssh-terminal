@@ -9,7 +9,11 @@
 //     的演示 shell（含监控 exec 通道），只截「用户看到的样子」，不做断言。
 //
 // 用法：node scripts/shot-store.mjs
-// 产出：docs/store-shots/01-terminal.png … 07-mobile.png
+// 上架平台对截图尺寸有硬性要求，脚本在写盘前按像素校验，不合规直接报错：
+//   桌面 1920×1080、平板 1600×1200、手机 750×1624（CSS 375×812 @2x）。
+// 产出：docs/store-shots/01-terminal.png … 06-quickcmd.png（桌面）
+//       07-tablet-files.png、08-tablet-tunnels.png（平板）
+//       09-mobile.png（手机）
 import { spawn } from 'node:child_process';
 import fs from 'node:fs';
 import net from 'node:net';
@@ -227,11 +231,26 @@ async function waitHealthy() {
   throw new Error('应用未就绪');
 }
 
-async function shot(cdp, name) {
+const SIZE = {
+  desktop: { w: 1920, h: 1080, dsf: 1 },
+  tablet: { w: 1600, h: 1200, dsf: 1 },
+  mobile: { w: 375, h: 812, dsf: 2 }, // 750×1624 物理像素
+};
+
+async function shot(cdp, name, expectW, expectH) {
   const r = await cdp.send('Page.captureScreenshot', { format: 'png' });
+  const buf = Buffer.from(r.data, 'base64');
+  const gotW = buf.readUInt32BE(16);
+  const gotH = buf.readUInt32BE(20);
+  if (gotW !== expectW || gotH !== expectH) {
+    throw new Error(`${name} 尺寸 ${gotW}×${gotH}，要求 ${expectW}×${expectH}`);
+  }
+  if (buf.length > 5 * 1024 * 1024) {
+    throw new Error(`${name} 超过 5 MB（${(buf.length / 1024 / 1024).toFixed(2)} MB）`);
+  }
   const file = path.join(OUT, name);
-  fs.writeFileSync(file, Buffer.from(r.data, 'base64'));
-  console.log(`  → ${path.relative(ROOT, file)}（${(fs.statSync(file).size / 1024).toFixed(1)} KB）`);
+  fs.writeFileSync(file, buf);
+  console.log(`  → ${path.relative(ROOT, file)}（${gotW}×${gotH}，${(buf.length / 1024).toFixed(1)} KB）`);
 }
 
 async function main() {
@@ -319,7 +338,7 @@ async function main() {
   await cdp.send('Runtime.enable');
   await cdp.send('DOM.enable');
   await cdp.send('Emulation.setDeviceMetricsOverride', {
-    width: 1440, height: 900, deviceScaleFactor: 1, mobile: false,
+    width: SIZE.desktop.w, height: SIZE.desktop.h, deviceScaleFactor: SIZE.desktop.dsf, mobile: false,
   });
   await cdp.send('Page.navigate', { url: `http://127.0.0.1:${APP_PORT}/` });
   await cdp.until(`!!document.querySelector('#host-list .host-item')`, 10000);
@@ -363,7 +382,7 @@ async function main() {
   await runCmd('df -h', '/vol1');
   await runCmd('docker ps', 'jellyfin');
   await sleep(400);
-  await shot(cdp, '01-terminal.png');
+  await shot(cdp, '01-terminal.png', 1920, 1080);
 
   /* ── 2. 文件面板：目录树 + 文件表 + 选中态 ── */
   await cdp.eval(`document.querySelector('.tab[data-view="files"]').click()`);
@@ -375,7 +394,7 @@ async function main() {
   })()`);
   await cdp.until(`!document.getElementById('f-download').disabled`, 4000);
   await sleep(300);
-  await shot(cdp, '02-files.png');
+  await shot(cdp, '02-files.png', 1920, 1080);
 
   /* ── 3. 上传弹窗：选中一个本机文件，等待点「开始上传」 ── */
   await cdp.eval(`document.getElementById('f-upload-btn').click()`);
@@ -385,7 +404,7 @@ async function main() {
   await cdp.send('DOM.setFileInputFiles', { nodeId, files: [UPLOAD_SRC] });
   await cdp.until(`document.querySelectorAll('#up-local-list .up-item').length === 1`, 5000);
   await sleep(300);
-  await shot(cdp, '03-upload.png');
+  await shot(cdp, '03-upload.png', 1920, 1080);
 
   await cdp.eval(`document.getElementById('up-start').click()`);
   await cdp.until(`document.getElementById('upload-modal').hidden`, 4000);
@@ -400,25 +419,48 @@ async function main() {
   await cdp.until(`document.getElementById('transfers-view').hidden === false`, 4000);
   await cdp.until(`document.querySelectorAll('#tx-list .tx').length > 0`, 5000);
   await sleep(500);
-  await shot(cdp, '04-transfers.png');
+  await shot(cdp, '04-transfers.png', 1920, 1080);
 
   /* ── 5. 隧道页签：本地转发 + 动态 SOCKS5 各一条，运行中 ── */
   await cdp.eval(`document.querySelector('.tab[data-view="tunnels"]').click()`);
   await cdp.until(`document.getElementById('tunnels-view').hidden === false`, 4000);
   await cdp.until(`document.querySelectorAll('#tn-list .tn-row.is-running').length === 2`, 8000);
   await sleep(1200);
-  await shot(cdp, '05-tunnels.png');
+  await shot(cdp, '05-tunnels.png', 1920, 1080);
 
   /* ── 6. 快捷命令页签 ── */
   await cdp.eval(`document.querySelector('.tab[data-view="quickcmd"]').click()`);
   await cdp.until(`document.getElementById('quickcmd-view').hidden === false`, 4000);
   await cdp.until(`document.querySelectorAll('#qc-list .qc-row').length > 0`, 6000);
   await sleep(400);
-  await shot(cdp, '06-quickcmd.png');
+  await shot(cdp, '06-quickcmd.png', 1920, 1080);
 
-  /* ── 7. 手机端竖屏（可选：切换视口后 MobileUI 认出来才截）── */
+  /* ── 7. 平板横屏 1600×1200：文件面板与隧道页签 ── */
   await cdp.send('Emulation.setDeviceMetricsOverride', {
-    width: 390, height: 844, deviceScaleFactor: 2, mobile: true,
+    width: SIZE.tablet.w, height: SIZE.tablet.h, deviceScaleFactor: SIZE.tablet.dsf, mobile: false,
+  });
+  await cdp.eval(`window.dispatchEvent(new Event('resize'))`);
+  await sleep(700);
+
+  await cdp.eval(`document.querySelector('.tab[data-view="files"]').click()`);
+  await cdp.until(`document.getElementById('files').hidden === false`, 4000);
+  await cdp.eval(`(() => {
+    const row = [...document.querySelectorAll('#f-rows tr')]
+      .find((r) => r.querySelector('.flabel')?.textContent === 'docker-compose.yml');
+    if (row) row.click();
+  })()`);
+  await sleep(400);
+  await shot(cdp, '07-tablet-files.png', 1600, 1200);
+
+  await cdp.eval(`document.querySelector('.tab[data-view="tunnels"]').click()`);
+  await cdp.until(`document.getElementById('tunnels-view').hidden === false`, 4000);
+  await cdp.until(`document.querySelectorAll('#tn-list .tn-row.is-running').length === 2`, 8000);
+  await sleep(800);
+  await shot(cdp, '08-tablet-tunnels.png', 1600, 1200);
+
+  /* ── 8. 手机端竖屏 375×812 @2x → 750×1624（切换视口后 MobileUI 认出来才截）── */
+  await cdp.send('Emulation.setDeviceMetricsOverride', {
+    width: SIZE.mobile.w, height: SIZE.mobile.h, deviceScaleFactor: SIZE.mobile.dsf, mobile: true,
   });
   await cdp.eval(`window.dispatchEvent(new Event('resize'))`);
   await sleep(900);
@@ -426,9 +468,9 @@ async function main() {
   if (mobileOk) {
     await cdp.eval(`window.MobileUI.refit && window.MobileUI.refit()`);
     await sleep(600);
-    await shot(cdp, '07-mobile.png');
+    await shot(cdp, '09-mobile.png', 750, 1624);
   } else {
-    console.log('  · 视口切换后 MobileUI 未进入移动形态，跳过 07-mobile.png');
+    throw new Error('视口切换后 MobileUI 未进入移动形态，无法产出 750×1624 手机截图');
   }
 
   if (cdp.logs.length) {
