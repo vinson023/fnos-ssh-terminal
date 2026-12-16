@@ -88,7 +88,7 @@ function parentOf(fsdb, abs) {
   return { parent: nodeAt(fsdb, i <= 0 ? '/' : abs.slice(0, i)), name: abs.slice(i + 1) };
 }
 
-export function startFakeSsh(fsdb, { port = 18331, failTimes = {} } = {}) {
+export function startFakeSsh(fsdb, { port = 18331, bindHost = '127.0.0.1', failTimes = {}, onShell = null, onExec = null } = {}) {
   const { private: hostKey } = utils.generateKeyPairSync('ed25519');
   const stats = { sftpChannels: 0, ops: [] };
   // 故意让某些路径前 N 次 OPEN 失败，用来验证客户端的自动重试。
@@ -144,11 +144,21 @@ export function startFakeSsh(fsdb, { port = 18331, failTimes = {} } = {}) {
         sock.on('error', () => stream.destroy?.());
       });
 
+      // onShell / onExec 是给「商店截图」脚本用的口子：那里要的不是断言用的假 shell，
+      // 而是能吐出像真机一样的提示符与命令输出的演示 shell，以及能应答监控采集的
+      // exec 通道。不传这两个回调时，下面一切行为与原来逐字节一致。
       client.on('session', (accept) => {
         const sess = accept();
         sess.on('pty', (a) => a && a());
+        if (typeof onExec === 'function') {
+          sess.on('exec', (acceptExec, rejectExec, info) => {
+            const stream = acceptExec();
+            onExec(stream, (info && info.command) || '');
+          });
+        }
         sess.on('shell', (acceptShell) => {
           const stream = acceptShell();
+          if (typeof onShell === 'function') { onShell(stream); return; }
           stream.write('FAKE-SHELL-READY\r\n');
           // readline 的 Ctrl+L（0x0c）：清屏 + 把提示符重画到左上角。真机 bash 就是
           // 这么响应的。假 shell 若不回这一下，"点清屏后提示符还在"就只能靠猜——
@@ -414,8 +424,13 @@ export function startFakeSsh(fsdb, { port = 18331, failTimes = {} } = {}) {
     });
   });
 
-  return new Promise((resolve) => {
-    server.listen(port, '127.0.0.1', () => resolve({ server, stats }));
+  return new Promise((resolve, reject) => {
+    const onErr = (e) => reject(e);
+    server.once('error', onErr);
+    server.listen(port, bindHost, () => {
+      server.off('error', onErr);
+      resolve({ server, stats });
+    });
   });
 }
 

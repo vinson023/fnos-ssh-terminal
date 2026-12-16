@@ -21,6 +21,7 @@
     "test:reclaim": "node scripts/test-session-reclaim.mjs",
     "test:cred": "node scripts/test-credentials.mjs",
     "test:id": "node scripts/test-identity.mjs",
+    "shots:store": "node scripts/shot-store.mjs",
     "verify:ui": "node scripts/shot-files.mjs && node scripts/shot-editor.mjs && node scripts/shot-transfers.mjs && node scripts/shot-tunnels.mjs && node scripts/shot-audit.mjs && node scripts/shot-cmd.mjs && node scripts/shot-mobile.mjs && node scripts/shot-layout.mjs",
     "verify:files": "node scripts/shot-files.mjs",
     "verify:editor": "node scripts/shot-editor.mjs",
