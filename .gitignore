@@ -26,3 +26,6 @@ reference/
 
 # ── 运行期数据 ─────────────────────────────────
 data/
+
+# ── 本地打包产物（由 scripts/build-signed.sh 生成）──────────
+sshapp/*.fpk

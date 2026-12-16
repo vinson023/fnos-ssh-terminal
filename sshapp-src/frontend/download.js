@@ -86,7 +86,7 @@ window.DownloadDialog = (() => {
       // 拿不到就用空值：输入框仍然是可编辑的，用户可以自己填
     }
     S.loaded = true;
-    if (!S.defaultDir) S.defaultDir = '/vol1/@appshare/sshapp';
+    if (!S.defaultDir) S.defaultDir = '/vol1/@appshare/sshapp/downloads';
     return S.defaultDir;
   }
 
@@ -111,7 +111,7 @@ window.DownloadDialog = (() => {
     el('dl-dir').value = S.dir;
 
     syncTarget();
-    // 共享目录建不出来时（重装/换机），真实落点已经换成兜底目录，
+    // 共享目录不可写时（重装/换机），真实落点已经换成兜底目录，
     // 必须说一句，否则用户会以为文件去了 /vol1/@appshare
     if (!S.sharedOk) msg(`NAS 共享目录不可写，已改用 ${S.dir}`, 'warn');
     el('download-modal').hidden = false;
@@ -143,7 +143,7 @@ window.DownloadDialog = (() => {
 
     const dir = normalizeDir(el('dl-dir').value);
     if (!dir) {
-      msg('先填一个 NAS 上的保存目录，例如 /vol1/@appshare/sshapp。', 'err');
+      msg('先填一个 NAS 上的保存目录，例如 /vol1/@appshare/sshapp/downloads。', 'err');
       el('dl-dir').focus();
       return;
     }

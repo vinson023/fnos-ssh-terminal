@@ -220,8 +220,8 @@ async function main() {
     }), JSONC);
     check('复制同名文件默认 409', cpDup.status === 409 && cpDup.json?.code === 'SFTP_EXISTS', cpDup.text.slice(0, 80));
 
-    // ── 下载到 NAS（0.1.21）：默认落点 /vol1/@appshare/sshapp 必须真能写 ──
-    const svDir = '/vol1/@appshare/sshapp';
+    // ── 下载到 NAS：默认落点（data-share 共享目录）必须真能写 ──
+    const svDir = '/vol1/@appshare/sshapp/downloads';
     const svRes = await req('POST', '/api/sftp/save-to-nas', JSON.stringify({
       sessionId: sid, path: `${DIR}/${smallName}`, dir: svDir,
     }), JSONC);

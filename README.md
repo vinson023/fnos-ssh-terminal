@@ -31,7 +31,7 @@
 | 终端 | xterm.js 多页签、断线可重新附着（detach / attach）、回放缓冲、命令补全、快捷命令、一键清屏（连滚动区） |
 | 文件 | SFTP 文件面板：列表 / 新建 / 重命名 / 删除 / 改权限 / 目录树，文本编辑器带语法高亮与编码判定 |
 | 上传 | 两种来源：**这台电脑的文件**、**NAS 上已有的文件**；默认落到当前目录 |
-| 下载 | 两种落点：**存回 NAS**（默认 `/vol1/@appshare/sshapp`）或**下载到这台电脑**，并显示完整落地路径 |
+| 下载 | 两种落点：**存回 NAS**（默认系统共享目录 `/vol1/@appshare/sshapp/downloads`，由 `data-share` 声明、安装时自动创建）或**下载到这台电脑**，并显示完整落地路径 |
 | 传输 | 队列、并发、实时进度、暂停 / 继续 / 取消；服务端直拷（NAS → NAS 不经浏览器） |
 | 隧道 | 本地 / 远程 / 动态（SOCKS5）转发，运行态显示连接数、上下行字节与行内错误 |
 | 审计 | 按用户、主机、时间筛选，统计时长与退出码，导出 CSV |
@@ -72,25 +72,31 @@ Node 22 服务（express + ws + ssh2）
 到 [Releases](https://github.com/vinson023/fnos-ssh-terminal/releases/latest) 下载
 `fnos-ssh-terminal-<版本>.fpk`，在 fnOS「应用中心 → 手动安装」里选中它。
 
-包未签名，安装时会提示「来源未知」，选继续即可。依赖 `nodejs_v22` 会自动带上；`platform=all`，
-x86 与 ARM 都能装。
+**1.0.0 起为开发者证书签名的正式包**（包内 `META-INF/` 带签名，安装时系统会联网校验证书）；
+更早的 0.1.x 为本地调试用的未签名包，安装会提示「来源未知」，选继续即可。
+依赖 `nodejs_v22` 会自动带上；`platform=all` 单包同时支持 x86_64 与 ARM64（ARM 仅做过静态跨架构校验，未在真机安装验证）。
 
 装好从桌面「SSH 终端」进入，或访问 `http://<NAS>:5666/app/sshapp`。
 
 ### 方式二：自己构建 fpk
 
-在开发机上构建（需要 Node 22；`deploy-fpk.sh` 会在 NAS 上用 `fnpack` 打包并安装）：
+在开发机上构建（需要 Node 22、fnpack 1.3.3+、已用 `fnpack cert import` 导入本机开发者证书）。
+**签名在 Windows 本机完成，私钥不上 NAS**：
 
 ```bash
 cd sshapp-src && npm install
-cd .. && bash scripts/build-fpk.sh          # 生成 dist/sshapp-pkg.tar.gz
-NAS_HOST=<NAS 地址> NAS_PASSWORD=<root 口令> bash scripts/deploy-fpk.sh
+cd .. && bash scripts/build-signed.sh       # 组装 + fnpack build 签名 → dist/fnos-ssh-terminal-<版本>.fpk
+NAS_HOST=<NAS 地址> NAS_PASSWORD=<root 口令> bash scripts/deploy-fpk.sh   # 上传并安装这个签名包
 ```
 
-`deploy-fpk.sh` 的流程是「备份数据 → 卸载 → 安装 → 回填数据 → 启动」：`appcenter-cli`
+`build-signed.sh` 会先跑 `build-fpk.sh` 组装 `sshapp/` 与跨架构守卫，再调 fnpack（默认取文档包里的
+`fnpack-1.3.4-windows-amd64.exe`，也可用 `FNPACK=` 指定）执行 `fnpack build`，并检查产出确有
+`META-INF/{signature.json,checksums.json,developer.crt}`、包内无 `.key`。
+
+`deploy-fpk.sh` 的流程是「校验签名 → 上传 → 备份数据 → 卸载 → 安装 → 回填数据 → 启动」：`appcenter-cli`
 没有 upgrade 命令，覆盖安装是 no-op，只能走这条路。凭据只从环境变量读，脚本里没有任何硬编码。
 
-不想让脚本连 NAS，也可以把打好的 `dist/*.fpk` 拿到应用中心手动安装。
+不想让脚本连 NAS，也可以把打好的 `dist/fnos-ssh-terminal-<版本>.fpk` 拿到应用中心手动安装。
 
 
 ### 方式三：源码直接跑（开发用）
@@ -157,7 +163,7 @@ node scripts/check-arch.mjs sshapp/app/server    # 0 个架构相关二进制才
 
 - 上传只支持选文件，不支持整个目录递归；
 - 无断点续传，大文件中断需重传；
-- fpk 未做签名，安装时 fnOS 会提示来源未知；
+- ARM64 只验证了包内无架构相关二进制，未在 arm64 真机安装验证（手工安装阶段的上架前待办）；
 - 单实例、单机数据，没有多 NAS 同步。
 
 ## 许可证

@@ -910,3 +910,57 @@ Linux 上永远走不到，而且 `EXEPATH` 只是 `path.resolve()`，不在加�
 | 撤按钮覆盖 | 工具条上不再有含「缓存」的按钮 / 前端不再加载 `cache.js` / `POST /api/cache/clear` 仍返 `{ok,sessions,…}` |
 | 假 shell 补的一条 | 收到 `0x0c` 时回 `ESC[H ESC[2J` + `root@fake:~# `——真机 readline 就是这个行为，假 shell 不回这一下，断言就只能靠猜 |
 | `npm test` | 全通过（缓存接口 15 项未受影响） |
+
+## 二十、正式版 1.0.0：签名包与 data-share 共享目录（2026-12-16）
+
+### 20.1 决策（用户确认）
+
+| 问题 | 决定 |
+|---|---|
+| G1 共享目录 | 改成声明 `data-share`（系统自动建目录并授予 ACL），不再 root 手工补建 |
+| 签名位置 | **Windows 本机**签名后再传包；私钥不上 NAS |
+| 包名 `sshapp` | 保持不动 |
+| ARM | 无真机；x86 与 ARM 合在**一个 FPK**（`platform=all`，包内零架构相关二进制） |
+| 版本号 | 签名版发 `1.0.0` |
+| 上架目标 | 先只做「应用中心手动安装签名包」验证 |
+
+### 20.2 改了什么
+
+- `sshapp/config/resource`：声明 `data-share.shares = [{ name: "sshapp/downloads" }]`。
+  安装时 fnOS 创建 `/vol1/@appshare/sshapp/downloads`（`sshapp:sshapp 700`）与
+  `/var/apps/sshapp/shares/downloads` 软链，并把绝对路径写入 `TRIM_DATA_SHARE_PATHS`。
+- `backend/server.js`：`SAVE_DIR` 优先级改为 `SSHAPP_SAVE_DIR` → `TRIM_DATA_SHARE_PATHS[0]` →
+  `<SAVE_ROOT>/sshapp/downloads`；`SAVE_ROOT` 天花板与兜底目录不变。
+- `frontend/download.js`：拿不到默认目录时的兜底文案改为 `/vol1/@appshare/sshapp/downloads`。
+- `cmd/install_callback`、`cmd/upgrade_callback`：删掉无效的 `mkdir/chown`（回调以 `uid=949 sshapp` 运行，
+  `/vol1/@appshare` 是 `root:root 000`），改为无操作；`deploy-fpk.sh` 里的 root 手工建目录也删除。
+- `scripts/build-signed.sh`（新）：`build-fpk.sh` 组装 → 本机 fnpack 1.3.4 `cert status` 检查 →
+  `fnpack build` → 复制到 `dist/fnos-ssh-terminal-<version>.fpk` → 校验 `META-INF` 三项且包内无 `.key`。
+- `scripts/deploy-fpk.sh`：改为「校验是签名包 → 上传 `/tmp/sshapp.fpk` → 备份 → 卸载 → 安装 → 恢复 → 启动」，
+  不再在 NAS 上 `fnpack build --nosign`，也不再需要 NAS 上有 `fnpack` 才能正式部署。
+
+### 20.3 真机验证（192.168.5.141，fnOS 1.2.1202）
+
+- 先 `rmdir` 掉之前 root 手工建的 `/vol1/@appshare/sshapp`（当时为空），再安装 1.0.0：
+  系统自动重建 `/vol1/@appshare/sshapp`（`root:root 000`）+ `downloads`（`sshapp:sshapp 700`），
+  `/var/apps/sshapp/shares/downloads` 软链存在；`runuser -u sshapp` 写入探针成功。
+- 进程环境：`TRIM_DATA_SHARE_PATHS=/vol1/@appshare/sshapp/downloads`；
+  `GET /app/sshapp/api/sftp/save-dir` → `{"dir":".../downloads","writable":true,"exists":true}`。
+- `appcenter-cli install-fpk /tmp/sshapp.fpk` 走完 `Verifying files` → `Installation complete`，应用 `running`；
+  `/api/health` 返回 `1.0.0`；首页资源 `app.css?v=0.2.21` / `app.js?v=0.2.19` / `download.js?v=0.1.1`。
+- 签名包 `dist/fnos-ssh-terminal-1.0.0.fpk`：`META-INF/signature.json` 的 `certificate_sha256`
+  = `4e08dce6…915af`（与证书指纹一致），`developer.crt` 与 `D://飞牛开发者证书//developer.crt` 逐字节一致。
+
+### 20.4 回归
+
+| 套件 | 结果 |
+|---|---|
+| `npm test` | 退出码 0，0 失败 |
+| `verify:ui` | 339 项全过（48 / 64 / 35 / 28 / 30 / 68 / 38 / 28） |
+
+### 20.5 仍待办
+
+- ARM64 真机安装验证（当前仅静态跨架构校验；`platform=all` 单包）。
+- 若后续提交开发者中心：包名需与开发者中心登记的应用名一致（参见 NAS 上 `com.vinson023.aria2` 的先例，
+  其网关路径为去点号的 `/app/com-vinson023-aria2`）——本轮按用户决定保持 `appname=sshapp`，仅做手动安装验证。
+

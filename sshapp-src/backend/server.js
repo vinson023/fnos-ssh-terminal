@@ -592,16 +592,21 @@ const MAX_DOWNLOAD_BYTES = envBytes('SFTP_MAX_DOWNLOAD_BYTES', 2 * 1024 ** 3);
 
 /* 「下载到 NAS」的落地位置。
  *
- * 默认 /vol1/@appshare/sshapp：@appshare 是 NAS 上各应用的共享目录，
- * 用户在文件管家/局域网里都能直接看到，不会像应用私有目录那样找不到。
+ * 默认取自 config/resource 的 data-share（sshapp/downloads）：fnOS 安装时建好
+ * /vol1/@appshare/sshapp/downloads 并授予包用户 ACL，同时把绝对路径放进
+ * TRIM_DATA_SHARE_PATHS（冒号分隔）。不能再自己往 @appshare 下 mkdir——它是
+ * root:root 000，而安装回调以包用户（uid=949）运行，必然 EACCES。
  * SAVE_ROOT 是允许写的天花板——dir 由前端传，不能让它变成"往 /etc 写文件"的通道。
  * 开发机（Windows/macOS）没有 /vol1，用 SSHAPP_SAVE_DIR 指到临时目录即可。
  */
+const SHARE_PATHS = String(process.env.TRIM_DATA_SHARE_PATHS || '')
+  .split(':').map((s) => s.trim()).filter(Boolean);
 const SAVE_ROOT = path.resolve(process.env.SSHAPP_SAVE_ROOT || '/vol1/@appshare');
-const SAVE_DIR = path.resolve(process.env.SSHAPP_SAVE_DIR || path.join(SAVE_ROOT, 'sshapp'));
-/* 兜底目录：@appshare 是 root:root 000，子目录得由安装期的特权步骤创建。
- * 换机器/重装后如果没建成，功能不该整个坏掉——退到应用自己的数据目录，
- * 前端会把真实路径显示出来（用户仍然看得到文件在哪）。 */
+const SAVE_DIR = path.resolve(
+  process.env.SSHAPP_SAVE_DIR || SHARE_PATHS[0] || path.join(SAVE_ROOT, 'sshapp', 'downloads'),
+);
+/* 兜底目录：极端情况下共享目录不可写（换机器/权限异常）时，功能不该整个坏掉——
+ * 退到应用自己的数据目录，前端会把真实路径显示出来（用户仍然看得到文件在哪）。 */
 const SAVE_FALLBACK = path.resolve(process.env.SSHAPP_SAVE_FALLBACK || path.join(DATA_ROOT, 'share'));
 
 function underDir(p, root) {

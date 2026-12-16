@@ -1,2 +1,9 @@
 {
+  "data-share": {
+    "shares": [
+      {
+        "name": "sshapp/downloads"
+      }
+    ]
+  }
 }
